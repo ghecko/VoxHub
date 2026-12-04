@@ -83,6 +83,41 @@ def test_the_setting_is_made_once_per_thread(vad):
     assert state.set_calls == [1]
 
 
+def test_the_clock_finds_the_one_window_that_stalled(vad, monkeypatch):
+    module, _ = vad
+    # Seconds at which the clock is created, then at the end of each window
+    ticks = iter([10.0, 10.0003, 10.0006, 10.3606, 10.3609, 10.3669])
+    monkeypatch.setattr(module.time, "perf_counter", lambda: next(ticks))
+
+    clock = module._WindowClock()
+    for _ in range(5):
+        clock(20.0)
+
+    assert clock.count == 5
+    assert clock.slowest_at == 2 and abs(clock.slowest - 0.36) < 1e-6
+    assert clock.slow == 2  # the stall, and the 6 ms window at the end
+
+
+def test_windows_are_timed_only_if_silero_can_report_them(vad):
+    module, state = vad
+    # The stub of silero_vad has no progress callback, like an old release
+    silero = module.SileroVAD()
+    assert silero._times_windows is False
+    assert silero.detect(_audio()) == REGIONS
+
+    def with_progress(wav, model, progress_tracking_callback=None, **kwargs):
+        for _ in range(4):
+            progress_tracking_callback(25.0)
+        state.seen_by_model.append("timed")
+        return [dict(region) for region in REGIONS]
+
+    sys.modules["silero_vad"].get_speech_timestamps = with_progress
+    silero = module.SileroVAD()
+    assert silero._times_windows is True
+    assert silero.detect(_audio()) == REGIONS
+    assert state.seen_by_model[-1] == "timed"
+
+
 def test_a_thread_already_on_one_is_left_alone(vad):
     module, state = vad
     state.threads = 1

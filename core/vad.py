@@ -1,5 +1,9 @@
+import gc
+import inspect
 import os
 import logging
+import threading
+import time
 import torch
 import numpy as np
 from typing import List, Dict, Optional, Callable
@@ -25,6 +29,65 @@ def _one_torch_thread():
         logger.info("Silero: this worker thread ran torch on %d threads, now on 1", threads)
 
 
+# ── Diagnostics ─────────────────────────────────────────────────────
+# On the GB10 a run of Silero costs about 8 ms of CPU per second of audio
+# when it is made alone, twice that inside the server, and now and then
+# 0.35 s more, all of it CPU time of the calling thread. What follows is
+# there to find out why; trim it once that is known.
+
+_gc_seconds = 0.0
+_gc_started = 0.0
+
+
+def _time_gc(phase, info):
+    """Add up the time Python's garbage collector takes, in any thread."""
+    global _gc_seconds, _gc_started
+    if phase == "start":
+        _gc_started = time.perf_counter()
+    else:
+        _gc_seconds += time.perf_counter() - _gc_started
+
+
+gc.callbacks.append(_time_gc)
+
+
+def _core() -> int:
+    """The CPU core the calling thread last ran on (Linux), or -1."""
+    try:
+        with open("/proc/thread-self/stat") as stat:
+            return int(stat.read().rsplit(")", 1)[1].split()[36])
+    except (OSError, ValueError, IndexError):
+        return -1
+
+
+class _WindowClock:
+    """Silero's progress callback: how long each 32 ms window took.
+
+    One window taking hundreds of milliseconds is a one-off (something
+    compiled, collected or set up); every window taking twice as long is a
+    slower core or a slower code path. The two look the same in a total.
+    """
+
+    SLOW = 0.005  # a window normally takes a quarter of a millisecond
+
+    def __init__(self):
+        self.count = 0
+        self.slow = 0
+        self.slowest = 0.0
+        self.slowest_at = 0
+        # The first window also carries what Silero does before it
+        self._last = time.perf_counter()
+
+    def __call__(self, percent=None):
+        now = time.perf_counter()
+        took, self._last = now - self._last, now
+        if took > self.slowest:
+            self.slowest, self.slowest_at = took, self.count
+        if took > self.SLOW:
+            self.slow += 1
+        self.count += 1
+
+
 class SileroVAD:
     """
     Silero Voice Activity Detection - Lightweight and fast.
@@ -35,6 +98,12 @@ class SileroVAD:
             from silero_vad import load_silero_vad, get_speech_timestamps
             self.model = load_silero_vad()
             self.get_speech_timestamps = get_speech_timestamps
+            # Older releases of silero-vad have no progress callback
+            try:
+                parameters = inspect.signature(get_speech_timestamps).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            self._times_windows = "progress_tracking_callback" in parameters
             self.threshold = threshold
             self.min_speech_duration_ms = min_speech_duration_ms
             self.min_silence_duration_ms = min_silence_duration_ms
@@ -47,6 +116,9 @@ class SileroVAD:
         Returns [{"start": float_s, "end": float_s}]
         """
         _one_torch_thread()
+        core, gc_before, started = _core(), _gc_seconds, time.perf_counter()
+        clock = _WindowClock()
+        timing = {"progress_tracking_callback": clock} if self._times_windows else {}
         wav = torch.from_numpy(audio.copy())
         timestamps = self.get_speech_timestamps(
             wav, self.model,
@@ -55,6 +127,13 @@ class SileroVAD:
             min_speech_duration_ms=self.min_speech_duration_ms,
             min_silence_duration_ms=self.min_silence_duration_ms,
             return_seconds=True,
+            **timing,
+        )
+        logger.info(
+            "Silero: %d windows in %.3fs on %s (core %d -> %d), slowest window #%d %.3fs, "
+            "%d over 5 ms, GC %.3fs",
+            clock.count, time.perf_counter() - started, threading.current_thread().name,
+            core, _core(), clock.slowest_at, clock.slowest, clock.slow, _gc_seconds - gc_before,
         )
         return [{"start": t["start"], "end": t["end"]} for t in timestamps]
 
