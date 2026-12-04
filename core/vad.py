@@ -1,4 +1,3 @@
-import gc
 import inspect
 import os
 import logging
@@ -29,26 +28,14 @@ def _one_torch_thread():
         logger.info("Silero: this worker thread ran torch on %d threads, now on 1", threads)
 
 
-# ── Diagnostics ─────────────────────────────────────────────────────
-# On the GB10 a run of Silero costs about 8 ms of CPU per second of audio
-# when it is made alone, twice that inside the server, and now and then
-# 0.35 s more, all of it CPU time of the calling thread. What follows is
-# there to find out why; trim it once that is known.
-
-_gc_seconds = 0.0
-_gc_started = 0.0
-
-
-def _time_gc(phase, info):
-    """Add up the time Python's garbage collector takes, in any thread."""
-    global _gc_seconds, _gc_started
-    if phase == "start":
-        _gc_started = time.perf_counter()
-    else:
-        _gc_seconds += time.perf_counter() - _gc_started
-
-
-gc.callbacks.append(_time_gc)
+# ── Slow runs ───────────────────────────────────────────────────────
+# A run of Silero costs 8 to 16 ms of CPU per second of audio. On a machine
+# that mixes fast and slow cores (NVIDIA Spark / GB10), a worker thread that
+# woke up on a slow core was measured ten times slower, window after window,
+# until the kernel moved it to a fast core 0.4 to 0.7 s later: all of it CPU
+# time, nothing a total can tell from a busy machine. Each run is therefore
+# timed window by window, and a slow one is logged with the cores it ran on.
+# The cure is to keep the container off the slow cores (VOXHUB_CPUSET).
 
 
 def _core() -> int:
@@ -63,9 +50,9 @@ def _core() -> int:
 class _WindowClock:
     """Silero's progress callback: how long each 32 ms window took.
 
-    One window taking hundreds of milliseconds is a one-off (something
-    compiled, collected or set up); every window taking twice as long is a
-    slower core or a slower code path. The two look the same in a total.
+    One window taking tens of milliseconds is a one-off (the model being
+    compiled on its first run); a long row of windows each taking ten times
+    too long is a slow core. The two look the same in a total.
     """
 
     SLOW = 0.005  # a window normally takes a quarter of a millisecond
@@ -116,7 +103,7 @@ class SileroVAD:
         Returns [{"start": float_s, "end": float_s}]
         """
         _one_torch_thread()
-        core, gc_before, started = _core(), _gc_seconds, time.perf_counter()
+        core, started = _core(), time.perf_counter()
         clock = _WindowClock()
         timing = {"progress_tracking_callback": clock} if self._times_windows else {}
         wav = torch.from_numpy(audio.copy())
@@ -129,11 +116,16 @@ class SileroVAD:
             return_seconds=True,
             **timing,
         )
-        logger.info(
-            "Silero: %d windows in %.3fs on %s (core %d -> %d), slowest window #%d %.3fs, "
-            "%d over 5 ms, GC %.3fs",
+        # The first run of a model has a couple of slow windows; a tenth of
+        # them is something else
+        slow_run = clock.count >= 50 and clock.slow * 10 >= clock.count
+        logger.log(
+            logging.WARNING if slow_run else logging.DEBUG,
+            "Silero: %d windows in %.3fs on %s (core %d -> %d), %d over 5 ms, slowest #%d %.3fs%s",
             clock.count, time.perf_counter() - started, threading.current_thread().name,
-            core, _core(), clock.slowest_at, clock.slowest, clock.slow, _gc_seconds - gc_before,
+            core, _core(), clock.slow, clock.slowest_at, clock.slowest,
+            ". Slow run: if this machine mixes fast and slow cores, keep the container "
+            "on the fast ones (VOXHUB_CPUSET)" if slow_run else "",
         )
         return [{"start": t["start"], "end": t["end"]} for t in timestamps]
 

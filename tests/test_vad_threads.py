@@ -5,6 +5,7 @@
 thread setting, so this runs without torch.
 """
 import importlib.util
+import logging
 import os
 import sys
 import types
@@ -116,6 +117,56 @@ def test_windows_are_timed_only_if_silero_can_report_them(vad):
     assert silero._times_windows is True
     assert silero.detect(_audio()) == REGIONS
     assert state.seen_by_model[-1] == "timed"
+
+
+def _timed_run(module, monkeypatch, caplog, slow_windows, windows=100):
+    """Run a detection whose first ``slow_windows`` windows take 6 ms and the
+    others half a millisecond; return the log records about that run."""
+    # The clock is read when the run starts, when the window clock is made,
+    # once per window and when the run ends
+    steps = iter([0.0, 0.0] + [0.006] * slow_windows + [0.0005] * (windows - slow_windows) + [0.0])
+    now = [50.0]
+
+    def perf_counter():
+        now[0] += next(steps)
+        return now[0]
+
+    def with_progress(wav, model, progress_tracking_callback=None, **kwargs):
+        for _ in range(windows):
+            progress_tracking_callback(1.0)
+        return [dict(region) for region in REGIONS]
+
+    monkeypatch.setitem(sys.modules["silero_vad"].__dict__, "get_speech_timestamps", with_progress)
+    silero = module.SileroVAD()
+    monkeypatch.setattr(module.time, "perf_counter", perf_counter)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=module.logger.name):
+        assert silero.detect(_audio()) == REGIONS
+    monkeypatch.undo()
+    return [record for record in caplog.records if "windows in" in record.getMessage()]
+
+
+def test_a_row_of_slow_windows_is_reported_with_the_cores(vad, monkeypatch, caplog):
+    module, state = vad
+    state.threads = 1
+
+    (record,) = _timed_run(module, monkeypatch, caplog, slow_windows=30)
+
+    assert record.levelno == logging.WARNING
+    message = record.getMessage()
+    assert "100 windows" in message and "30 over 5 ms" in message
+    assert "core " in message and "VOXHUB_CPUSET" in message
+
+
+def test_the_slow_windows_of_a_first_run_are_not_reported(vad, monkeypatch, caplog):
+    module, state = vad
+    state.threads = 1
+
+    # Two slow windows out of a hundred: the model being compiled
+    (record,) = _timed_run(module, monkeypatch, caplog, slow_windows=2)
+
+    assert record.levelno == logging.DEBUG
+    assert "VOXHUB_CPUSET" not in record.getMessage()
 
 
 def test_a_thread_already_on_one_is_left_alone(vad):

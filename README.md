@@ -405,6 +405,7 @@ python test_jobs.py audio/your_audio_file.mp3
 | `HF_TOKEN` | — | Required for Pyannote/hybrid VAD and gated models |
 | `VOXTRAL_VLLM_URL` | `http://voxtral-vllm:8000/v1` | Base URL of the vLLM server (used by `voxtral:*-vllm` models) |
 | `VOXTRAL_VLLM_API_KEY` | `EMPTY` | API key passed to the vLLM server (only needed if vLLM was started with `--api-key`) |
+| `VOXHUB_CPUSET` | *(all cores)* | CPU cores the `voxhub-api` and `voxtral-vllm` containers may run on, e.g. `5-9,15-19`. **DGX Spark / GB10:** set it to the fast cores, a request that wakes up on a slow one is several times slower (see `.env.example`) |
 | `VOXTRAL_VLLM_TIMEOUT` | `120` | HTTP timeout in seconds for vLLM transcription calls |
 | `VOXTRAL_VLLM_RETRIES` | `3` | Number of retry attempts on transient vLLM errors |
 | `VOXTRAL_VLLM_IMAGE` | `vllm/vllm-openai:latest` | Docker image for the `voxtral-vllm` service. Override when upstream doesn't support your GPU (e.g. Blackwell / GB10 — see "Using a custom vLLM image") |

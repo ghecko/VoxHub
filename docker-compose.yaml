@@ -92,6 +92,10 @@ services:
     profiles: ["vllm"]
     container_name: voxtral-vllm
     hostname: voxtral-vllm
+    # CPU cores this container may run on; empty = all of them. On a machine
+    # that mixes fast and slow cores (NVIDIA Spark / GB10), set VOXHUB_CPUSET
+    # to the fast ones: see .env.example.
+    cpuset: "${VOXHUB_CPUSET:-}"
     # Mistral-format models need these flags; see:
     # https://docs.vllm.ai/en/latest/api/vllm/model_executor/models/voxtral/
     # Using the YAML list form (not a folded string) so the JSON value of
@@ -172,6 +176,10 @@ services:
     # this project's directory name (which compose otherwise prefixes).
     container_name: voxhub-api
     hostname: voxhub-api
+    # CPU cores this container may run on; empty = all of them. On a machine
+    # that mixes fast and slow cores (NVIDIA Spark / GB10), set VOXHUB_CPUSET
+    # to the fast ones: see .env.example.
+    cpuset: "${VOXHUB_CPUSET:-}"
     # No `ports:` block — the API is reachable only via the shared
     # proxy-net Docker network at http://voxhub-api:8000. To expose it on
     # the host as well, add e.g. `ports: ["127.0.0.1:8000:8000"]`.
