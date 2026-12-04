@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 import torch
 import logging
@@ -25,12 +26,20 @@ class TranscriptionService:
         self._models: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
         self._semaphore = asyncio.Semaphore(config.max_concurrent)
+        # Dictation-style requests have a few slots of their own (see _slot)
+        self._fast_slots = max(0, int(getattr(config, "fast_concurrent", 0)))
+        self._fast_semaphore = asyncio.Semaphore(max(self._fast_slots, 1))
         self._vad_engines: Dict[str, UnifiedVAD] = {}
         self._boundary_refiner: Optional[BoundaryRefiner] = None
         self._lang_detector: Optional[WhisperLanguageDetector] = None
         self._aligner = None                 # core.align.ForcedAligner (wordalign)
         self._aligner_failed = False
         self._chunk_vad = None               # SileroVAD used for chunk boundaries
+        # Silero keeps state between frames: the fast lane must not share the
+        # instance a long recording is walking through, nor use its own from
+        # two requests at once.
+        self._fast_chunk_vad = None
+        self._fast_vad_lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_flags: Dict[str, asyncio.Event] = {}
         self._cleanup_task: Optional[asyncio.Task] = None
@@ -103,6 +112,8 @@ class TranscriptionService:
         """True while a transcription runs (sync request or background job)."""
         if self._semaphore._value < self.config.max_concurrent:
             return True
+        if self._fast_semaphore._value < max(self._fast_slots, 1):
+            return True
         return any(j["status"] in ("pending", "processing") for j in self._jobs.values())
 
     async def free_resources(self, unload_models: bool = False) -> Dict[str, Any]:
@@ -124,7 +135,8 @@ class TranscriptionService:
             for attr, name in (("_boundary_refiner", "boundary_refiner"),
                                ("_lang_detector", "lang_detector"),
                                ("_aligner", "aligner"),
-                               ("_chunk_vad", "chunk_vad")):
+                               ("_chunk_vad", "chunk_vad"),
+                               ("_fast_chunk_vad", "fast_chunk_vad")):
                 if getattr(self, attr) is not None:
                     freed.append(name)
                 setattr(self, attr, None)
@@ -368,16 +380,48 @@ class TranscriptionService:
                 )
         return self._aligner
 
+    def _new_chunk_vad(self):
+        from core.vad import SileroVAD
+        return SileroVAD(
+            threshold=self.config.chunk_silero_threshold,
+            min_speech_duration_ms=200,
+            min_silence_duration_ms=300,
+        )
+
     def _get_chunk_vad(self):
         """Silero instance used for silence-bounded chunking (wordalign)."""
         if self._chunk_vad is None:
-            from core.vad import SileroVAD
-            self._chunk_vad = SileroVAD(
-                threshold=self.config.chunk_silero_threshold,
-                min_speech_duration_ms=200,
-                min_silence_duration_ms=300,
-            )
+            self._chunk_vad = self._new_chunk_vad()
         return self._chunk_vad
+
+    def _fast_speech_regions(self, audio, sampling_rate: int):
+        """Speech regions for a fast-lane request, on that lane's own Silero
+        instance, one request at a time (a dictation takes it milliseconds)."""
+        with self._fast_vad_lock:
+            if self._fast_chunk_vad is None:
+                self._fast_chunk_vad = self._new_chunk_vad()
+            return self._fast_chunk_vad.detect(audio, sampling_rate)
+
+    def _slot(self, model_spec: str, pipeline: str, skip_align: bool):
+        """Which queue a request waits in: ``(semaphore, is_fast)``.
+
+        A dictation (``align=false`` without diarization, wordalign pipeline)
+        needs no GPU work in this process: Silero runs on the CPU and the ASR
+        model lives in a remote server that batches concurrent requests. Such
+        a request gets a slot of its own instead of waiting for the recording
+        being transcribed. Everything else, and any request whose backend runs
+        in this process or is not loaded yet, waits in the main queue.
+        """
+        model = self._models.get(model_spec)
+        if (
+            self._fast_slots > 0
+            and skip_align
+            and pipeline == "wordalign"
+            and model is not None
+            and getattr(model, "is_remote", False)
+        ):
+            return self._fast_semaphore, True
+        return self._semaphore, False
 
     async def _detect_language(self, audio, model_spec: str, language: Optional[str],
                                request_id: str, job_id: Optional[str],
@@ -518,8 +562,9 @@ class TranscriptionService:
         # for a free slot (another transcription running).
         timings: Dict[str, float] = {}
         t_request = time.monotonic()
+        slot, fast = self._slot(model_spec, pipeline, skip_align)
 
-        async with self._semaphore:
+        async with slot:
             timings["queue"] = time.monotonic() - t_request
             # ── 1. Load audio ─────────────────────────────────────────
             self._check_cancelled(job_id, "before loading")
@@ -583,7 +628,7 @@ class TranscriptionService:
                 final_data = await self._run_wordalign(
                     audio, model_spec, lang_hint, prompt, diarize,
                     request_id, job_id, speaker_hints, warnings, diagnostics,
-                    align=not skip_align, timings=timings,
+                    align=not skip_align, timings=timings, fast=fast,
                 )
             else:
                 if diarize and vad_mode == "silero":
@@ -649,7 +694,8 @@ class TranscriptionService:
             timings["total"] = time.monotonic() - t_request
             result["timings"] = {k: round(v, 3) for k, v in timings.items()}
             logger.info(
-                f"[{request_id}] Done in {timings['total']:.2f}s for {duration:.1f}s of audio ("
+                f"[{request_id}] Done in {timings['total']:.2f}s for {duration:.1f}s of audio"
+                f"{', fast lane' if fast else ''} ("
                 + ", ".join(f"{k} {v:.2f}" for k, v in timings.items() if k != "total" and v >= 0.005)
                 + ")"
             )
@@ -844,12 +890,14 @@ class TranscriptionService:
         diagnostics: Optional[Dict[str, Any]] = None,
         align: bool = True,
         timings: Optional[Dict[str, float]] = None,
+        fast: bool = False,
     ) -> List[Dict]:
         """Run pipeline B. ``diagnostics``, when given, receives the raw pyannote
         ``turns`` so the caller can expose them (bench DER, offline tuning of
         the word→speaker rule). ``align=False`` skips forced alignment (word
         times spread evenly inside each chunk); ``timings`` receives the
-        seconds spent in each stage."""
+        seconds spent in each stage; ``fast`` is a request running beside the
+        main queue (see ``_slot``)."""
         from core.chunking import build_chunks, split_chunk
         from core.align import assign_word_speakers, words_to_segments, uniform_word_times, split_words
 
@@ -863,9 +911,12 @@ class TranscriptionService:
         # recording this is minutes of CPU with no intermediate progress, so
         # the poller must see a heartbeat or it declares the job stale.
         t_vad = time.monotonic()
-        chunk_vad = self._get_chunk_vad()
+        if fast:
+            detect = asyncio.to_thread(self._fast_speech_regions, audio, sampling_rate)
+        else:
+            detect = asyncio.to_thread(self._get_chunk_vad().detect, audio, sampling_rate)
         speech = await self._await_with_heartbeat(
-            asyncio.ensure_future(asyncio.to_thread(chunk_vad.detect, audio, sampling_rate)),
+            asyncio.ensure_future(detect),
             job_id, stage="vad", ceiling=self._PROG_WA_CHUNK[1] - 0.5,
         )
         logger.info(

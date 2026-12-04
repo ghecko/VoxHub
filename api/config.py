@@ -65,6 +65,12 @@ class ServerConfig(BaseSettings):
     
     # Performance
     max_concurrent: int = 1
+    fast_concurrent: int = Field(
+        default=2, ge=0,
+        description="Dictation-style requests (align=false, no diarization, remote ASR backend) served "
+                    "alongside the transcriptions counted by max_concurrent, so a dictation does not wait "
+                    "behind a long recording. 0 = they queue with the others.",
+    )
 
     # Job result retention (seconds). Completed/failed/cancelled jobs are purged after this delay.
     idle_free_seconds: int = Field(default=0, description="Free pyannote/aligner/lang-detector and empty the CUDA cache after this many idle seconds (0 = off, env VOXHUB_IDLE_FREE_SECONDS)")

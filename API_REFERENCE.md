@@ -118,6 +118,8 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
 
 > `timings` (VoxHub extension) gives the seconds spent in each stage of the request: `queue` (waiting for a free slot while another transcription runs), `load_audio`, `model`, `language`, `aligner_load`, `vad`, `transcribe`, `diarize` (what was left to wait for once the chunks were transcribed), `align`, `embeddings` and `total`. Stages that did not run are absent.
 
+> **Dictation does not queue behind a recording.** A request with `align=false` and no diarization, on the `wordalign` pipeline with a remote ASR backend (vLLM), needs no GPU work in the API process. It is served beside the transcription in progress instead of waiting for it, in one of `VOXHUB_FAST_CONCURRENT` slots (default 2, `0` turns this off). `timings.queue` shows the wait either way.
+
 #### Response (`text`)
 
 ```

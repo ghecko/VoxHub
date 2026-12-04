@@ -1,4 +1,5 @@
-"""The ``align=false`` fast path and the per-stage timings.
+"""The ``align=false`` fast path, its own lane beside the main queue, and the
+per-stage timings.
 
 ``TranscriptionService`` is exercised for real; only the heavy modules it
 imports (torch, the VAD stack, the language probe, the model registry, the
@@ -31,8 +32,16 @@ class _Transcriber:
 
 
 class _ChunkVad:
+    def __init__(self):
+        self.calls = 0
+
     def detect(self, audio, sampling_rate=16000):
+        self.calls += 1
         return [{"start": 0.5, "end": len(audio) / sampling_rate - 0.5}]
+
+
+class _InProcessTranscriber(_Transcriber):
+    is_remote = False
 
 
 class _Aligner:
@@ -91,7 +100,9 @@ def service(monkeypatch):
 
     svc = transcriber.TranscriptionService(ServerConfig())
     svc._models["voxtral:stub"] = _Transcriber()
+    svc._models["whisper:stub"] = _InProcessTranscriber()
     svc._chunk_vad = _ChunkVad()
+    svc._fast_chunk_vad = _ChunkVad()
     svc._aligner = _Aligner()
     svc._lang_detector = _Detector()
     svc.get_vad = lambda mode: _Pyannote()
@@ -167,3 +178,83 @@ def test_verbose_json_exposes_timings(service):
     assert body["text"] == TEXT
     # The plain OpenAI ``json`` format stays a bare text.
     assert json.loads(format_transcription(result, ResponseFormat.JSON).body) == {"text": TEXT}
+
+
+# ── The fast lane: a dictation beside the main queue ──────────────────
+
+
+def _dictate(svc, **kwargs):
+    kwargs.setdefault("model_spec", "voxtral:stub")
+    return svc.transcribe(audio_path="dictation.wav", pipeline="wordalign", diarize=False, **kwargs)
+
+
+def test_a_dictation_does_not_wait_behind_a_recording(service):
+    async def scenario():
+        await service._semaphore.acquire()  # a recording is being transcribed
+        try:
+            fast = await asyncio.wait_for(_dictate(service, align=False), 5)
+            # The same request with alignment is ordinary work: it waits its turn
+            ordinary = asyncio.ensure_future(_dictate(service))
+            await asyncio.sleep(0.2)
+            assert not ordinary.done()
+        finally:
+            service._semaphore.release()
+        return fast, await asyncio.wait_for(ordinary, 5)
+
+    fast, ordinary = asyncio.run(scenario())
+    assert fast["timings"]["queue"] < 0.1
+    assert ordinary["timings"]["queue"] >= 0.2
+    assert " ".join(s["text"] for s in fast["segments"]) == TEXT
+
+
+def test_the_fast_lane_has_its_own_silero(service):
+    _run(service, diarize=False, align=False)
+    assert (service._fast_chunk_vad.calls, service._chunk_vad.calls) == (1, 0)
+    _run(service, diarize=False)
+    assert (service._fast_chunk_vad.calls, service._chunk_vad.calls) == (1, 1)
+
+
+def test_only_a_remote_backend_already_loaded_takes_the_fast_lane(service):
+    slot = lambda spec, pipeline="wordalign", skip=True: service._slot(spec, pipeline, skip)[1]  # noqa: E731
+    assert slot("voxtral:stub") is True
+    # A model running in this process cannot serve two requests at once
+    assert slot("whisper:stub") is False
+    # Not loaded yet: loading it is the main queue's business
+    assert slot("voxtral:other") is False
+    # The legacy pipeline runs pyannote, and aligned requests use the aligner
+    assert slot("voxtral:stub", pipeline="legacy") is False
+    assert slot("voxtral:stub", skip=False) is False
+
+
+def test_an_in_process_backend_waits_even_with_align_false(service):
+    async def scenario():
+        await service._semaphore.acquire()
+        try:
+            waiting = asyncio.ensure_future(_dictate(service, model_spec="whisper:stub", align=False))
+            await asyncio.sleep(0.2)
+            assert not waiting.done()
+        finally:
+            service._semaphore.release()
+        return await asyncio.wait_for(waiting, 5)
+
+    assert asyncio.run(scenario())["timings"]["queue"] >= 0.2
+
+
+def test_fast_lane_can_be_switched_off(service):
+    service._fast_slots = 0
+    assert service._slot("voxtral:stub", "wordalign", True) == (service._semaphore, False)
+
+
+def test_a_running_dictation_counts_as_busy(service):
+    assert service.is_busy() is False
+
+    async def scenario():
+        await service._fast_semaphore.acquire()
+        try:
+            return service.is_busy()
+        finally:
+            service._fast_semaphore.release()
+
+    # So the auxiliary models are not freed under a dictation
+    assert asyncio.run(scenario()) is True
+    assert service.is_busy() is False
