@@ -1,3 +1,4 @@
+import contextlib
 import os
 import threading
 import time
@@ -43,6 +44,8 @@ class TranscriptionService:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_flags: Dict[str, asyncio.Event] = {}
         self._cleanup_task: Optional[asyncio.Task] = None
+        # When work last went on: the idle clock of _idle_free_check
+        self._last_activity = time.time()
 
     def _get_lang_detector(self) -> Optional[WhisperLanguageDetector]:
         """Lazy-construct the Whisper-based language detector."""
@@ -183,6 +186,21 @@ class TranscriptionService:
             self._purge_expired_jobs()
             await self._idle_free_check()
 
+    @contextlib.asynccontextmanager
+    async def _working(self, slot: asyncio.Semaphore):
+        """Hold a transcription slot and note when work last went on.
+
+        The idle clock used to restart only when the once-a-minute check
+        happened to fall during a request: short requests never did, so the
+        aligner and Silero were dropped and reloaded (about 1.5 s) while
+        requests kept coming."""
+        async with slot:
+            self._last_activity = time.time()
+            try:
+                yield
+            finally:
+                self._last_activity = time.time()
+
     async def _idle_free_check(self):
         """Free auxiliary models after VOXHUB_IDLE_FREE_SECONDS without activity (0 = off)."""
         idle = getattr(self.config, "idle_free_seconds", 0)
@@ -191,10 +209,7 @@ class TranscriptionService:
         if self.is_busy():
             self._last_activity = time.time()
             return
-        last = getattr(self, "_last_activity", None)
-        if last is None:
-            self._last_activity = time.time()
-            return
+        last = self._last_activity
         has_aux = bool(self._vad_engines or self._aligner or self._lang_detector or self._boundary_refiner)
         if has_aux and time.time() - last >= idle:
             try:
@@ -575,7 +590,7 @@ class TranscriptionService:
         t_request = time.monotonic()
         slot, fast = self._slot(model_spec, pipeline, skip_align)
 
-        async with slot:
+        async with self._working(slot):
             timings["queue"] = time.monotonic() - t_request
             # ── 1. Load audio ─────────────────────────────────────────
             self._check_cancelled(job_id, "before loading")
