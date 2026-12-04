@@ -221,7 +221,7 @@ def main() -> int:
                     row["elapsed_s"] = elapsed
                     row["rtf"] = round(elapsed / dur, 3)
                 stage_s = hyp.get("timings") or {}
-                for col, key in (("asr_s", "transcribe"), ("align_s", "align")):
+                for col, key in (("vad_s", "vad"), ("asr_s", "transcribe"), ("align_s", "align")):
                     if key in stage_s:
                         row[col] = stage_s[key]
                 if hyp.get("warnings"):
@@ -231,7 +231,7 @@ def main() -> int:
     with open(os.path.join(args.out, "results.json"), "w", encoding="utf-8") as f:
         json.dump(rows, f, ensure_ascii=False, indent=1)
 
-    cols = ["file", "pipeline", "model", "wer", "cpwer", "der", "der_miss", "der_fa", "der_conf", "der_turns", "merges", "n_speakers", "n_segments", "asr_s", "align_s", "rtf", "elapsed_s"]
+    cols = ["file", "pipeline", "model", "wer", "cpwer", "der", "der_miss", "der_fa", "der_conf", "der_turns", "merges", "n_speakers", "n_segments", "vad_s", "asr_s", "align_s", "rtf", "elapsed_s"]
     present = [c for c in cols if any(c in r for r in rows)]
     widths = {c: max(len(c), *(len(str(r.get(c, ""))) for r in rows)) for c in present}
     print()

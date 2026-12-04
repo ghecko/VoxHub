@@ -109,14 +109,14 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
     }
   ],
   "pipeline": "wordalign",
-  "timings": {"queue": 0.0, "load_audio": 0.05, "model": 0.0, "language": 0.12, "aligner_load": 0.0, "vad": 0.04, "transcribe": 1.21, "align": 0.31, "total": 1.74},
+  "timings": {"queue": 0.0, "load_audio": 0.05, "model": 0.0, "language": 0.12, "aligner_load": 0.0, "vad": 0.06, "vad_wait": 0.0, "vad_cpu": 0.06, "transcribe": 1.21, "align": 0.31, "total": 1.76},
   "warnings": []
 }
 ```
 
 > **Note:** `speaker`, `confidence`, `words`, `pipeline` and `warnings` are VoxHub extensions not present in the OpenAI API. `language` is the code detected by the language probe (or the one you passed), `duration` is the real audio duration. `confidence` (0-1) is the mean CTC alignment score of the segment's words and is only present on the `wordalign` pipeline; `words` only when `timestamp_granularities[]=word` was requested. `avg_logprob`, `compression_ratio` and `no_speech_prob` are kept for OpenAI compatibility and return `0.0`.
 
-> `timings` (VoxHub extension) gives the seconds spent in each stage of the request: `queue` (waiting for a free slot while another transcription runs), `load_audio`, `model`, `language`, `aligner_load`, `vad`, `transcribe`, `diarize` (what was left to wait for once the chunks were transcribed), `align`, `embeddings` and `total`. Stages that did not run are absent.
+> `timings` (VoxHub extension) gives the seconds spent in each stage of the request: `queue` (waiting for a free slot while another transcription runs), `load_audio`, `model`, `language`, `aligner_load`, `vad`, `transcribe`, `diarize` (what was left to wait for once the chunks were transcribed), `align`, `embeddings` and `total`. Stages that did not run are absent. Two more values split `vad` (wordalign pipeline): `vad_wait`, the time before a worker thread picked the VAD up, and `vad_cpu`, the CPU time that thread spent on it. Silero takes about 10 ms of CPU per second of audio; a `vad` well above `vad_wait + vad_cpu` means the thread was kept waiting instead of computing.
 
 > **Dictation does not queue behind a recording.** A request with `align=false` and no diarization, on the `wordalign` pipeline with a remote ASR backend (vLLM), needs no GPU work in the API process. It is served beside the transcription in progress instead of waiting for it, in one of `VOXHUB_FAST_CONCURRENT` slots (default 2, `0` turns this off). `timings.queue` shows the wait either way.
 

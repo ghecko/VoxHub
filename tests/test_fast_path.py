@@ -165,6 +165,9 @@ def test_timings_cover_the_stages_and_add_up(service):
             assert timings[key] >= 0
         assert ("diarize" in timings) == kwargs["diarize"]
         assert timings["total"] >= max(v for k, v in timings.items() if k != "total")
+        # The VAD says how long it waited for a thread and what CPU it used
+        assert timings["vad_wait"] >= 0 and timings["vad_cpu"] >= 0
+        assert timings["vad_wait"] + timings["vad_cpu"] <= timings["vad"] + 0.01
 
 
 def test_verbose_json_exposes_timings(service):

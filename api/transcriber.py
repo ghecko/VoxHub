@@ -394,9 +394,20 @@ class TranscriptionService:
             self._chunk_vad = self._new_chunk_vad()
         return self._chunk_vad
 
+    @staticmethod
+    def _timed(queued: float, fn, *args):
+        """Run ``fn`` in this worker thread. Returns its result, how long the
+        call waited for the thread, and the CPU time the thread spent on it:
+        a wall time well above that CPU time means the thread was kept
+        waiting rather than computing."""
+        waited = time.monotonic() - queued
+        cpu = time.thread_time()
+        return fn(*args), waited, time.thread_time() - cpu
+
     def _fast_speech_regions(self, audio, sampling_rate: int):
         """Speech regions for a fast-lane request, on that lane's own Silero
-        instance, one request at a time (a dictation takes it milliseconds)."""
+        instance, one request at a time (a dictation takes it about 10 ms
+        per second of audio)."""
         with self._fast_vad_lock:
             if self._fast_chunk_vad is None:
                 self._fast_chunk_vad = self._new_chunk_vad()
@@ -911,20 +922,22 @@ class TranscriptionService:
         # recording this is minutes of CPU with no intermediate progress, so
         # the poller must see a heartbeat or it declares the job stale.
         t_vad = time.monotonic()
-        if fast:
-            detect = asyncio.to_thread(self._fast_speech_regions, audio, sampling_rate)
-        else:
-            detect = asyncio.to_thread(self._get_chunk_vad().detect, audio, sampling_rate)
-        speech = await self._await_with_heartbeat(
+        regions = self._fast_speech_regions if fast else self._get_chunk_vad().detect
+        detect = asyncio.to_thread(self._timed, time.monotonic(), regions, audio, sampling_rate)
+        speech, vad_wait, vad_cpu = await self._await_with_heartbeat(
             asyncio.ensure_future(detect),
             job_id, stage="vad", ceiling=self._PROG_WA_CHUNK[1] - 0.5,
         )
+        vad_seconds = time.monotonic() - t_vad
         logger.info(
             f"[{request_id}] Silero chunking VAD: {len(speech)} speech regions "
-            f"in {time.monotonic() - t_vad:.1f}s for {duration:.0f}s of audio"
+            f"in {vad_seconds:.2f}s (waited {vad_wait:.2f}s for a thread, {vad_cpu:.2f}s of CPU) "
+            f"for {duration:.0f}s of audio"
         )
         if timings is not None:
-            timings["vad"] = time.monotonic() - t_vad
+            timings["vad"] = vad_seconds
+            timings["vad_wait"] = vad_wait
+            timings["vad_cpu"] = vad_cpu
         chunks = build_chunks(
             speech, duration,
             target_duration=self.config.chunk_target_duration,

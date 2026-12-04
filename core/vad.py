@@ -8,6 +8,23 @@ from core.diarize import DiarizationAnalyzer
 logger = logging.getLogger(__name__)
 
 
+def _one_torch_thread():
+    """Make the calling thread run torch on a single core, as Silero needs.
+
+    Silero does a tiny computation per 32 ms window: handed out to many cores
+    it spends its time waiting for them. The ``silero_vad`` package sets torch
+    to one thread when it is imported, but that only reaches the thread that
+    imports it and the threads that first use torch afterwards. A worker
+    thread that ran torch code before (it loaded the aligner, say) keeps the
+    count it started with, so the setting is repeated here, in the thread
+    that runs the model.
+    """
+    threads = torch.get_num_threads()
+    if threads != 1:
+        torch.set_num_threads(1)
+        logger.info("Silero: this worker thread ran torch on %d threads, now on 1", threads)
+
+
 class SileroVAD:
     """
     Silero Voice Activity Detection - Lightweight and fast.
@@ -29,6 +46,7 @@ class SileroVAD:
         Detect speech segments in the audio.
         Returns [{"start": float_s, "end": float_s}]
         """
+        _one_torch_thread()
         wav = torch.from_numpy(audio.copy())
         timestamps = self.get_speech_timestamps(
             wav, self.model,
@@ -53,6 +71,7 @@ class SileroVAD:
 
         Returns [{"start": float_s, "end": float_s, "probability": float}]
         """
+        _one_torch_thread()
         wav = torch.from_numpy(audio.copy())
         frame_size = 512  # Silero operates on 512-sample (32ms @ 16kHz) frames
 
