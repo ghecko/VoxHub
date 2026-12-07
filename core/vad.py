@@ -1,11 +1,78 @@
+import inspect
 import os
 import logging
+import threading
+import time
 import torch
 import numpy as np
 from typing import List, Dict, Optional, Callable
 from core.diarize import DiarizationAnalyzer
 
 logger = logging.getLogger(__name__)
+
+
+def _one_torch_thread():
+    """Make the calling thread run torch on a single core, as Silero needs.
+
+    Silero does a tiny computation per 32 ms window: handed out to many cores
+    it spends its time waiting for them. The ``silero_vad`` package sets torch
+    to one thread when it is imported, but that only reaches the thread that
+    imports it and the threads that first use torch afterwards. A worker
+    thread that ran torch code before (it loaded the aligner, say) keeps the
+    count it started with, so the setting is repeated here, in the thread
+    that runs the model.
+    """
+    threads = torch.get_num_threads()
+    if threads != 1:
+        torch.set_num_threads(1)
+        logger.info("Silero: this worker thread ran torch on %d threads, now on 1", threads)
+
+
+# ── Slow runs ───────────────────────────────────────────────────────
+# A run of Silero costs 8 to 16 ms of CPU per second of audio. On a machine
+# that mixes fast and slow cores (NVIDIA Spark / GB10), a worker thread that
+# woke up on a slow core was measured ten times slower, window after window,
+# until the kernel moved it to a fast core 0.4 to 0.7 s later: all of it CPU
+# time, nothing a total can tell from a busy machine. Each run is therefore
+# timed window by window, and a slow one is logged with the cores it ran on.
+# The cure is to keep the container off the slow cores (VOXHUB_CPUSET).
+
+
+def _core() -> int:
+    """The CPU core the calling thread last ran on (Linux), or -1."""
+    try:
+        with open("/proc/thread-self/stat") as stat:
+            return int(stat.read().rsplit(")", 1)[1].split()[36])
+    except (OSError, ValueError, IndexError):
+        return -1
+
+
+class _WindowClock:
+    """Silero's progress callback: how long each 32 ms window took.
+
+    One window taking tens of milliseconds is a one-off (the model being
+    compiled on its first run); a long row of windows each taking ten times
+    too long is a slow core. The two look the same in a total.
+    """
+
+    SLOW = 0.005  # a window normally takes a quarter of a millisecond
+
+    def __init__(self):
+        self.count = 0
+        self.slow = 0
+        self.slowest = 0.0
+        self.slowest_at = 0
+        # The first window also carries what Silero does before it
+        self._last = time.perf_counter()
+
+    def __call__(self, percent=None):
+        now = time.perf_counter()
+        took, self._last = now - self._last, now
+        if took > self.slowest:
+            self.slowest, self.slowest_at = took, self.count
+        if took > self.SLOW:
+            self.slow += 1
+        self.count += 1
 
 
 class SileroVAD:
@@ -18,6 +85,12 @@ class SileroVAD:
             from silero_vad import load_silero_vad, get_speech_timestamps
             self.model = load_silero_vad()
             self.get_speech_timestamps = get_speech_timestamps
+            # Older releases of silero-vad have no progress callback
+            try:
+                parameters = inspect.signature(get_speech_timestamps).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            self._times_windows = "progress_tracking_callback" in parameters
             self.threshold = threshold
             self.min_speech_duration_ms = min_speech_duration_ms
             self.min_silence_duration_ms = min_silence_duration_ms
@@ -29,6 +102,10 @@ class SileroVAD:
         Detect speech segments in the audio.
         Returns [{"start": float_s, "end": float_s}]
         """
+        _one_torch_thread()
+        core, started = _core(), time.perf_counter()
+        clock = _WindowClock()
+        timing = {"progress_tracking_callback": clock} if self._times_windows else {}
         wav = torch.from_numpy(audio.copy())
         timestamps = self.get_speech_timestamps(
             wav, self.model,
@@ -37,6 +114,18 @@ class SileroVAD:
             min_speech_duration_ms=self.min_speech_duration_ms,
             min_silence_duration_ms=self.min_silence_duration_ms,
             return_seconds=True,
+            **timing,
+        )
+        # The first run of a model has a couple of slow windows; a tenth of
+        # them is something else
+        slow_run = clock.count >= 50 and clock.slow * 10 >= clock.count
+        logger.log(
+            logging.WARNING if slow_run else logging.DEBUG,
+            "Silero: %d windows in %.3fs on %s (core %d -> %d), %d over 5 ms, slowest #%d %.3fs%s",
+            clock.count, time.perf_counter() - started, threading.current_thread().name,
+            core, _core(), clock.slow, clock.slowest_at, clock.slowest,
+            ". Slow run: if this machine mixes fast and slow cores, keep the container "
+            "on the fast ones (VOXHUB_CPUSET)" if slow_run else "",
         )
         return [{"start": t["start"], "end": t["end"]} for t in timestamps]
 
@@ -53,6 +142,7 @@ class SileroVAD:
 
         Returns [{"start": float_s, "end": float_s, "probability": float}]
         """
+        _one_torch_thread()
         wav = torch.from_numpy(audio.copy())
         frame_size = 512  # Silero operates on 512-sample (32ms @ 16kHz) frames
 

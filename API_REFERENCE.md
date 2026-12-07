@@ -45,6 +45,7 @@ Transcribe an audio file. OpenAI-compatible — any client that works with the O
 | `diarize` | bool | no | Server default (`true`) | Enable/disable speaker diarization for this request. |
 | `vad_mode` | string | no | Server default (`hybrid`) | **Legacy pipeline only.** VAD strategy: `silero`, `pyannote`, `hybrid`, `none`. See [VAD Modes](#vad-modes). With `diarize=true` and `vad_mode=silero` every segment is `SPEAKER_00` and a `warnings` entry is returned. |
 | `pipeline` | string | no | Server default (`wordalign`) | `wordalign` (transcribe silence-bounded chunks, diarize in parallel, CTC-align words, attach a speaker per word) or `legacy` (diarize first, transcribe each speaker turn). See [Pipelines](#pipelines). |
+| `align` | bool | no | `true` | `false` is the fast path for dictation and quick text, when `diarize` is off: forced alignment is skipped, so word and segment timestamps are spread evenly inside each chunk (`score` 0), and the language probe is skipped for backends that detect the language themselves (`language` is then `unknown` unless you pass one). Ignored, with a `warnings` entry, when `diarize=true`: attributing words to speakers needs real word times. |
 | `num_speakers` | int | no | — | Exact number of speakers (pyannote hint). Mutually exclusive with `min_speakers`/`max_speakers`. |
 | `min_speakers` | int | no | — | Lower bound on the number of speakers. |
 | `max_speakers` | int | no | — | Upper bound on the number of speakers. |
@@ -108,11 +109,16 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
     }
   ],
   "pipeline": "wordalign",
+  "timings": {"queue": 0.0, "load_audio": 0.05, "model": 0.0, "language": 0.12, "aligner_load": 0.0, "vad": 0.06, "vad_wait": 0.0, "vad_cpu": 0.06, "transcribe": 1.21, "align": 0.31, "total": 1.76},
   "warnings": []
 }
 ```
 
 > **Note:** `speaker`, `confidence`, `words`, `pipeline` and `warnings` are VoxHub extensions not present in the OpenAI API. `language` is the code detected by the language probe (or the one you passed), `duration` is the real audio duration. `confidence` (0-1) is the mean CTC alignment score of the segment's words and is only present on the `wordalign` pipeline; `words` only when `timestamp_granularities[]=word` was requested. `avg_logprob`, `compression_ratio` and `no_speech_prob` are kept for OpenAI compatibility and return `0.0`.
+
+> `timings` (VoxHub extension) gives the seconds spent in each stage of the request: `queue` (waiting for a free slot while another transcription runs), `load_audio`, `model`, `language`, `aligner_load`, `vad`, `transcribe`, `diarize` (what was left to wait for once the chunks were transcribed), `align`, `embeddings` and `total`. Stages that did not run are absent. Two more values split `vad` (wordalign pipeline): `vad_wait`, the time before a worker thread picked the VAD up, and `vad_cpu`, the CPU time that thread spent on it. Silero takes about 10 ms of CPU per second of audio; a `vad` well above `vad_wait + vad_cpu` means the thread was kept waiting instead of computing.
+
+> **Dictation does not queue behind a recording.** A request with `align=false` and no diarization, on the `wordalign` pipeline with a remote ASR backend (vLLM), needs no GPU work in the API process. It is served beside the transcription in progress instead of waiting for it, in one of `VOXHUB_FAST_CONCURRENT` slots (default 2, `0` turns this off). `timings.queue` shows the wait either way.
 
 #### Response (`text`)
 
@@ -200,6 +206,7 @@ Same as `/v1/audio/transcriptions`, except `temperature` and `timestamp_granular
 | `diarize` | bool | no | Server default | Enable/disable diarization |
 | `vad_mode` | string | no | Server default | VAD strategy (legacy pipeline): `silero`, `pyannote`, `hybrid`, `none` |
 | `pipeline` | string | no | Server default | `wordalign` or `legacy` |
+| `align` | bool | no | `true` | `false` skips forced alignment when `diarize` is off (see above) |
 | `num_speakers` / `min_speakers` / `max_speakers` | int | no | — | pyannote speaker-count hints (exact count *or* range) |
 | `return_speaker_embeddings` | string | no | `"false"` | `"true"` to compute per-speaker voice embeddings |
 

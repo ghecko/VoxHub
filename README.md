@@ -405,6 +405,7 @@ python test_jobs.py audio/your_audio_file.mp3
 | `HF_TOKEN` | — | Required for Pyannote/hybrid VAD and gated models |
 | `VOXTRAL_VLLM_URL` | `http://voxtral-vllm:8000/v1` | Base URL of the vLLM server (used by `voxtral:*-vllm` models) |
 | `VOXTRAL_VLLM_API_KEY` | `EMPTY` | API key passed to the vLLM server (only needed if vLLM was started with `--api-key`) |
+| `VOXHUB_CPUSET` | *(all cores)* | CPU cores the `voxhub-api` and `voxtral-vllm` containers may run on, e.g. `5-9,15-19`. **DGX Spark / GB10:** set it to the fast cores, a request that wakes up on a slow one is several times slower. See "Machines with fast and slow cores" below; `python3 scripts/fast_cores.py` prints the value |
 | `VOXTRAL_VLLM_TIMEOUT` | `120` | HTTP timeout in seconds for vLLM transcription calls |
 | `VOXTRAL_VLLM_RETRIES` | `3` | Number of retry attempts on transient vLLM errors |
 | `VOXTRAL_VLLM_IMAGE` | `vllm/vllm-openai:latest` | Docker image for the `voxtral-vllm` service. Override when upstream doesn't support your GPU (e.g. Blackwell / GB10 — see "Using a custom vLLM image") |
@@ -416,6 +417,75 @@ python test_jobs.py audio/your_audio_file.mp3
 | `VOXTRAL_VLLM_GPU_MEM` | `0.90` | `--gpu-memory-utilization` passed to vLLM. **DGX Spark / GB10:** the unified memory is reported as GPU memory, so use an absolute budget such as `0.12` (~15 GiB); 0.90 fails at startup with `Free memory ... is less than desired GPU memory utilization`. |
 
 > **Tip — Language Detection**: Whisper models auto-detect the spoken language by default. If you're getting translated output (e.g., English text for French audio), set the `language` parameter explicitly in your request.
+
+### Machines with fast and slow cores (DGX Spark / GB10, hybrid CPUs)
+
+Some CPUs mix fast and slow cores: the DGX Spark / GB10 has ten of each, and
+recent Intel desktop and laptop chips have P-cores and E-cores. The kernel
+runs a thread on whichever core it likes, and a request whose thread wakes up
+on a slow core is several times slower until it is moved to a fast one.
+
+On a GB10, with nothing else running, dictations of 5 to 19 s showed:
+
+- a VAD of 0.35 to 0.75 s instead of 0.1 s on one request in five;
+- Voxtral 2.6 to 3 times slower for tens of seconds at a time, with the GPU at
+  28 % instead of 96 %: it was waiting for the CPU.
+
+With the `voxhub-api` and `voxtral-vllm` containers kept on the fast cores,
+neither showed in the bench that followed.
+
+**1. Find the fast cores**, on the host:
+
+```bash
+python3 scripts/fast_cores.py
+```
+
+```text
+cores 0-4      2808 MHz  capacity 718
+cores 5-9      3900 MHz  capacity 997
+cores 10-14    2808 MHz  capacity 731
+cores 15-18    3900 MHz  capacity 1017
+core  19       3900 MHz  capacity 1024
+
+Fast cores: 5-9,15-19 (10 of 20). In .env:
+VOXHUB_CPUSET=5-9,15-19
+```
+
+That is the output on a DGX Spark / GB10. On a machine whose cores are all
+alike, the script says so and there is nothing to set. By hand, the same
+information is in
+`grep . /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq`: the top
+frequency of each core in kHz, the fast cores being those with the highest
+values (a few percent apart is the same kind of core).
+
+**2. Put the line it prints in `.env`.**
+
+**3. Apply and check:**
+
+```bash
+docker compose up -d voxhub-api voxtral-vllm
+docker inspect -f '{{.Name}} {{.HostConfig.CpusetCpus}}' voxhub-api voxtral-vllm
+```
+
+To try it first without recreating anything, on running containers (it lasts
+until a container is recreated):
+
+```bash
+docker update --cpuset-cpus "5-9,15-19" voxhub-api voxtral-vllm
+```
+
+If you start vLLM yourself with `docker run`, pass `--cpuset-cpus` there.
+
+**How to tell that it is happening.** VoxHub logs a warning when a VAD is slow
+window after window, with the cores the thread ran on (here it started on a
+slow one and was moved 0.7 s later):
+
+```text
+Silero: 304 windows in 0.826s on uvloop_0 (core 2 -> 5), 129 over 5 ms, slowest #70 0.006s. Slow run: ...
+```
+
+Other signs: `timings.vad` far above 10 to 20 ms per second of audio, or
+`nvidia-smi` showing the GPU well below 100 % while a transcription runs.
 
 ### CLI Flags
 
@@ -513,6 +583,7 @@ core/
   registry.py         models.yaml loader / transcriber factory
   transcribe*.py      ASR backends (Voxtral, Voxtral-vLLM, Whisper, Granite, Moonshine, Canary)
 bench/                cpWER / DER benchmark harness (legacy vs wordalign vs any backend)
+scripts/              fast_cores.py: which CPU cores to set in VOXHUB_CPUSET
 tests/                Unit tests for the pure-Python pipeline pieces (pytest)
 main.py               CLI entry point
 server.py             API entry point

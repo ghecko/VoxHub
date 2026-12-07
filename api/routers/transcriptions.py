@@ -92,6 +92,7 @@ async def transcribe_audio(
     max_speakers: Annotated[Optional[int], Form(ge=1, le=50)] = None,
     pipeline: Annotated[Optional[PipelineMode], Form()] = None,
     context_bias: Annotated[Optional[List[str]], Form()] = None,
+    align: Annotated[Optional[bool], Form()] = None,
 ):
     """
     OpenAI-compatible transcription endpoint.
@@ -103,6 +104,9 @@ async def transcribe_audio(
     to ``verbose_json`` (wordalign pipeline only). ``context_bias`` (one form
     field per term, as in Mistral's API) is accepted for backends that
     support biasing; with any other backend it is ignored with a warning.
+    ``align=false`` is the fast path for dictation (diarization off): forced
+    alignment and the informational language probe are skipped, timestamps
+    are approximate. ``verbose_json`` carries per-stage ``timings`` (seconds).
     """
     request_id = getattr(request.state, "request_id", "unknown")
     service = get_transcription_service(config)
@@ -131,6 +135,7 @@ async def transcribe_audio(
             max_speakers=max_speakers,
             pipeline=pipeline.value if pipeline else None,
             context_bias=context_bias,
+            align=align,
         )
 
         # 3. Format result
@@ -202,6 +207,7 @@ async def create_transcription_job(
     max_speakers: Annotated[Optional[int], Form(ge=1, le=50)] = None,
     pipeline: Annotated[Optional[PipelineMode], Form()] = None,
     context_bias: Annotated[Optional[List[str]], Form()] = None,
+    align: Annotated[Optional[bool], Form()] = None,
 ):
     request_id = getattr(request.state, "request_id", "unknown")
     job_id = str(uuid.uuid4())
@@ -234,6 +240,7 @@ async def create_transcription_job(
         max_speakers=max_speakers,
         pipeline=pipeline.value if pipeline else None,
         context_bias=context_bias,
+        align=align,
     )
 
     return {

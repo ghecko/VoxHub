@@ -1,4 +1,6 @@
+import contextlib
 import os
+import threading
 import time
 import torch
 import logging
@@ -25,15 +27,25 @@ class TranscriptionService:
         self._models: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
         self._semaphore = asyncio.Semaphore(config.max_concurrent)
+        # Dictation-style requests have a few slots of their own (see _slot)
+        self._fast_slots = max(0, int(getattr(config, "fast_concurrent", 0)))
+        self._fast_semaphore = asyncio.Semaphore(max(self._fast_slots, 1))
         self._vad_engines: Dict[str, UnifiedVAD] = {}
         self._boundary_refiner: Optional[BoundaryRefiner] = None
         self._lang_detector: Optional[WhisperLanguageDetector] = None
         self._aligner = None                 # core.align.ForcedAligner (wordalign)
         self._aligner_failed = False
         self._chunk_vad = None               # SileroVAD used for chunk boundaries
+        # Silero keeps state between frames: the fast lane must not share the
+        # instance a long recording is walking through, nor use its own from
+        # two requests at once.
+        self._fast_chunk_vad = None
+        self._fast_vad_lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_flags: Dict[str, asyncio.Event] = {}
         self._cleanup_task: Optional[asyncio.Task] = None
+        # When work last went on: the idle clock of _idle_free_check
+        self._last_activity = time.time()
 
     def _get_lang_detector(self) -> Optional[WhisperLanguageDetector]:
         """Lazy-construct the Whisper-based language detector."""
@@ -103,6 +115,8 @@ class TranscriptionService:
         """True while a transcription runs (sync request or background job)."""
         if self._semaphore._value < self.config.max_concurrent:
             return True
+        if self._fast_semaphore._value < max(self._fast_slots, 1):
+            return True
         return any(j["status"] in ("pending", "processing") for j in self._jobs.values())
 
     async def free_resources(self, unload_models: bool = False) -> Dict[str, Any]:
@@ -124,7 +138,8 @@ class TranscriptionService:
             for attr, name in (("_boundary_refiner", "boundary_refiner"),
                                ("_lang_detector", "lang_detector"),
                                ("_aligner", "aligner"),
-                               ("_chunk_vad", "chunk_vad")):
+                               ("_chunk_vad", "chunk_vad"),
+                               ("_fast_chunk_vad", "fast_chunk_vad")):
                 if getattr(self, attr) is not None:
                     freed.append(name)
                 setattr(self, attr, None)
@@ -171,6 +186,21 @@ class TranscriptionService:
             self._purge_expired_jobs()
             await self._idle_free_check()
 
+    @contextlib.asynccontextmanager
+    async def _working(self, slot: asyncio.Semaphore):
+        """Hold a transcription slot and note when work last went on.
+
+        The idle clock used to restart only when the once-a-minute check
+        happened to fall during a request: short requests never did, so the
+        aligner and Silero were dropped and reloaded (about 1.5 s) while
+        requests kept coming."""
+        async with slot:
+            self._last_activity = time.time()
+            try:
+                yield
+            finally:
+                self._last_activity = time.time()
+
     async def _idle_free_check(self):
         """Free auxiliary models after VOXHUB_IDLE_FREE_SECONDS without activity (0 = off)."""
         idle = getattr(self.config, "idle_free_seconds", 0)
@@ -179,10 +209,7 @@ class TranscriptionService:
         if self.is_busy():
             self._last_activity = time.time()
             return
-        last = getattr(self, "_last_activity", None)
-        if last is None:
-            self._last_activity = time.time()
-            return
+        last = self._last_activity
         has_aux = bool(self._vad_engines or self._aligner or self._lang_detector or self._boundary_refiner)
         if has_aux and time.time() - last >= idle:
             try:
@@ -368,29 +395,79 @@ class TranscriptionService:
                 )
         return self._aligner
 
+    def _new_chunk_vad(self):
+        from core.vad import SileroVAD
+        return SileroVAD(
+            threshold=self.config.chunk_silero_threshold,
+            min_speech_duration_ms=200,
+            min_silence_duration_ms=300,
+        )
+
     def _get_chunk_vad(self):
         """Silero instance used for silence-bounded chunking (wordalign)."""
         if self._chunk_vad is None:
-            from core.vad import SileroVAD
-            self._chunk_vad = SileroVAD(
-                threshold=self.config.chunk_silero_threshold,
-                min_speech_duration_ms=200,
-                min_silence_duration_ms=300,
-            )
+            self._chunk_vad = self._new_chunk_vad()
         return self._chunk_vad
 
+    @staticmethod
+    def _timed(queued: float, fn, *args):
+        """Run ``fn`` in this worker thread. Returns its result, how long the
+        call waited for the thread, and the CPU time the thread spent on it:
+        a wall time well above that CPU time means the thread was kept
+        waiting rather than computing."""
+        waited = time.monotonic() - queued
+        cpu = time.thread_time()
+        return fn(*args), waited, time.thread_time() - cpu
+
+    def _fast_speech_regions(self, audio, sampling_rate: int):
+        """Speech regions for a fast-lane request, on that lane's own Silero
+        instance, one request at a time (a dictation takes it about 10 ms
+        per second of audio)."""
+        with self._fast_vad_lock:
+            if self._fast_chunk_vad is None:
+                self._fast_chunk_vad = self._new_chunk_vad()
+            return self._fast_chunk_vad.detect(audio, sampling_rate)
+
+    def _slot(self, model_spec: str, pipeline: str, skip_align: bool):
+        """Which queue a request waits in: ``(semaphore, is_fast)``.
+
+        A dictation (``align=false`` without diarization, wordalign pipeline)
+        needs no GPU work in this process: Silero runs on the CPU and the ASR
+        model lives in a remote server that batches concurrent requests. Such
+        a request gets a slot of its own instead of waiting for the recording
+        being transcribed. Everything else, and any request whose backend runs
+        in this process or is not loaded yet, waits in the main queue.
+        """
+        model = self._models.get(model_spec)
+        if (
+            self._fast_slots > 0
+            and skip_align
+            and pipeline == "wordalign"
+            and model is not None
+            and getattr(model, "is_remote", False)
+        ):
+            return self._fast_semaphore, True
+        return self._semaphore, False
+
     async def _detect_language(self, audio, model_spec: str, language: Optional[str],
-                               request_id: str, job_id: Optional[str]) -> tuple:
+                               request_id: str, job_id: Optional[str],
+                               probe: bool = True) -> tuple:
         """Return (language_hint_for_backend, detected_language_for_response).
 
         Backends with native LID (whisper, voxtral) never receive a hint we
         derived from the probe — they are better at it than whisper-base —
         but we still report the detected code in the response so consumers
-        get a real ``language`` field instead of "unknown".
+        get a real ``language`` field instead of "unknown". ``probe=False``
+        skips that informational probe for those backends.
         """
         normalized = (language or "").strip().lower()
         if normalized not in ("", "auto"):
             return normalized, normalized
+        if not probe and model_spec.startswith(self._NATIVE_LID_PREFIXES):
+            # The probe would only fill the response's ``language`` field
+            # (these backends detect the language themselves): the fast path
+            # (align=false) does without it.
+            return None, None
 
         detector = self._get_lang_detector()
         if detector is None:
@@ -469,6 +546,7 @@ class TranscriptionService:
         max_speakers: Optional[int] = None,
         pipeline: Optional[str] = None,
         context_bias: Optional[List[str]] = None,
+        align: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Transcribe *audio_path* and return a result dict::
 
@@ -480,7 +558,15 @@ class TranscriptionService:
               "warnings": [...],
               "speaker_embeddings": {...}, # only when requested
               "speaker_embedding_model": {"id": ..., "dim": ...},
+              "timings": {"queue": 0.0, "transcribe": 1.2, ..., "total": 1.6},  # seconds per stage
             }
+
+        ``align=False`` is the fast path for dictation (wordalign pipeline,
+        diarization off): forced alignment is skipped, so word and segment
+        times are spread evenly inside each chunk, and the informational
+        language probe is skipped for backends that detect the language
+        themselves. With ``diarize=True`` it is ignored (with a warning):
+        attributing words to speakers needs real word times.
         """
         model_spec = normalize_model_spec(model_spec or self.config.model)
         vad_mode = str(vad_mode or (self.config.vad.value if hasattr(self.config.vad, "value") else self.config.vad))
@@ -494,13 +580,25 @@ class TranscriptionService:
             ) if v is not None
         }
         warnings: List[str] = []
+        skip_align = align is False
+        if skip_align and diarize:
+            warnings.append("align=false ignored: diarization needs word timestamps")
+            skip_align = False
+        # Seconds per stage, returned as ``timings``. ``queue`` is the wait
+        # for a free slot (another transcription running).
+        timings: Dict[str, float] = {}
+        t_request = time.monotonic()
+        slot, fast = self._slot(model_spec, pipeline, skip_align)
 
-        async with self._semaphore:
+        async with self._working(slot):
+            timings["queue"] = time.monotonic() - t_request
             # ── 1. Load audio ─────────────────────────────────────────
             self._check_cancelled(job_id, "before loading")
             self._job_progress(job_id, self._PROG_LOADING[0], stage="loading")
             logger.info(f"[{request_id}] Loading audio: {audio_path}")
+            t_stage = time.monotonic()
             audio = await asyncio.to_thread(load_audio, audio_path)
+            timings["load_audio"] = time.monotonic() - t_stage
             duration = len(audio) / 16000.0
             self._job_progress(job_id, self._PROG_LOADING[1])
 
@@ -511,7 +609,9 @@ class TranscriptionService:
             # ~1 s instead of after language detection, aligner load and
             # chunking (~30-60 s on a cold start).
             self._job_progress(job_id, self._PROG_LOADING[1], stage="loading_model")
+            t_stage = time.monotonic()
             asr_model = await self.get_model(model_spec)
+            timings["model"] = time.monotonic() - t_stage
             context_bias = [t.strip() for t in (context_bias or []) if t and t.strip()]
             if context_bias and not getattr(asr_model, "supports_context_bias", False):
                 # Accepted so clients can send it unconditionally; wiring it
@@ -524,14 +624,24 @@ class TranscriptionService:
                 warnings.append(f"context_bias ignored: {model_spec} does not support biasing")
 
             # ── 1b. Language detection ────────────────────────────────
+            t_stage = time.monotonic()
             lang_hint, detected_language = await self._detect_language(
-                audio, model_spec, language, request_id, job_id
+                audio, model_spec, language, request_id, job_id, probe=not skip_align
             )
+            timings["language"] = time.monotonic() - t_stage
             self._job_progress(job_id, self._PROG_LANG_DETECT[1])
 
             # ── 2-4. Pipeline ─────────────────────────────────────────
             # Aligner load (~1.2 GB for MMS_FA on first use) happens off the loop.
-            if pipeline == "wordalign" and await asyncio.to_thread(self._get_aligner) is None:
+            # The fast path never touches the aligner, so it neither waits for
+            # that load nor falls back to legacy when the aligner is missing.
+            t_stage = time.monotonic()
+            aligner_missing = (
+                pipeline == "wordalign" and not skip_align
+                and await asyncio.to_thread(self._get_aligner) is None
+            )
+            timings["aligner_load"] = time.monotonic() - t_stage
+            if aligner_missing:
                 warnings.append(
                     f"forced aligner '{self.config.align_model}' unavailable; "
                     "fell back to the legacy pipeline"
@@ -539,10 +649,12 @@ class TranscriptionService:
                 pipeline = "legacy"
 
             diagnostics: Dict[str, Any] = {}
+            t_pipeline = time.monotonic()
             if pipeline == "wordalign":
                 final_data = await self._run_wordalign(
                     audio, model_spec, lang_hint, prompt, diarize,
                     request_id, job_id, speaker_hints, warnings, diagnostics,
+                    align=not skip_align, timings=timings, fast=fast,
                 )
             else:
                 if diarize and vad_mode == "silero":
@@ -555,6 +667,7 @@ class TranscriptionService:
                     audio, model_spec, lang_hint, prompt, vad_mode, diarize,
                     request_id, job_id, speaker_hints, diagnostics,
                 )
+                timings["pipeline"] = time.monotonic() - t_pipeline
 
             result: Dict[str, Any] = {
                 "segments": final_data,
@@ -586,6 +699,7 @@ class TranscriptionService:
             # ── 5. Speaker embeddings ─────────────────────────────────
             if return_speaker_embeddings and diarize and final_data:
                 self._job_progress(job_id, self._PROG_EMBEDDINGS[0], stage="embeddings")
+                t_stage = time.monotonic()
                 try:
                     from core.embeddings import extract_per_speaker_embeddings, embedding_model_info
                     logger.info(f"[{request_id}] Extracting per-speaker embeddings ({self.config.embedding_model})")
@@ -601,6 +715,16 @@ class TranscriptionService:
                 except Exception as e:
                     logger.warning(f"[{request_id}] Speaker embedding extraction failed: {e}")
                     warnings.append(f"speaker embedding extraction failed: {e}")
+                timings["embeddings"] = time.monotonic() - t_stage
+
+            timings["total"] = time.monotonic() - t_request
+            result["timings"] = {k: round(v, 3) for k, v in timings.items()}
+            logger.info(
+                f"[{request_id}] Done in {timings['total']:.2f}s for {duration:.1f}s of audio"
+                f"{', fast lane' if fast else ''} ("
+                + ", ".join(f"{k} {v:.2f}" for k, v in timings.items() if k != "total" and v >= 0.005)
+                + ")"
+            )
 
             if job_id:
                 self._update_job(
@@ -790,10 +914,16 @@ class TranscriptionService:
         diarize: bool, request_id: str, job_id: Optional[str],
         speaker_hints: Dict[str, Any], warnings: List[str],
         diagnostics: Optional[Dict[str, Any]] = None,
+        align: bool = True,
+        timings: Optional[Dict[str, float]] = None,
+        fast: bool = False,
     ) -> List[Dict]:
         """Run pipeline B. ``diagnostics``, when given, receives the raw pyannote
         ``turns`` so the caller can expose them (bench DER, offline tuning of
-        the word→speaker rule)."""
+        the word→speaker rule). ``align=False`` skips forced alignment (word
+        times spread evenly inside each chunk); ``timings`` receives the
+        seconds spent in each stage; ``fast`` is a request running beside the
+        main queue (see ``_slot``)."""
         from core.chunking import build_chunks, split_chunk
         from core.align import assign_word_speakers, words_to_segments, uniform_word_times, split_words
 
@@ -807,15 +937,22 @@ class TranscriptionService:
         # recording this is minutes of CPU with no intermediate progress, so
         # the poller must see a heartbeat or it declares the job stale.
         t_vad = time.monotonic()
-        chunk_vad = self._get_chunk_vad()
-        speech = await self._await_with_heartbeat(
-            asyncio.ensure_future(asyncio.to_thread(chunk_vad.detect, audio, sampling_rate)),
+        regions = self._fast_speech_regions if fast else self._get_chunk_vad().detect
+        detect = asyncio.to_thread(self._timed, time.monotonic(), regions, audio, sampling_rate)
+        speech, vad_wait, vad_cpu = await self._await_with_heartbeat(
+            asyncio.ensure_future(detect),
             job_id, stage="vad", ceiling=self._PROG_WA_CHUNK[1] - 0.5,
         )
+        vad_seconds = time.monotonic() - t_vad
         logger.info(
             f"[{request_id}] Silero chunking VAD: {len(speech)} speech regions "
-            f"in {time.monotonic() - t_vad:.1f}s for {duration:.0f}s of audio"
+            f"in {vad_seconds:.2f}s (waited {vad_wait:.2f}s for a thread, {vad_cpu:.2f}s of CPU) "
+            f"for {duration:.0f}s of audio"
         )
+        if timings is not None:
+            timings["vad"] = vad_seconds
+            timings["vad_wait"] = vad_wait
+            timings["vad_cpu"] = vad_cpu
         chunks = build_chunks(
             speech, duration,
             target_duration=self.config.chunk_target_duration,
@@ -924,13 +1061,17 @@ class TranscriptionService:
         # poller sees a frozen job on the last chunk(s) and kills it as stale
         # (300 s in OpenHiNotes). bump=0: touch updated_at only, the progress
         # bar keeps following completed chunks.
+        t_asr = time.monotonic()
         await self._await_with_heartbeat(
             asyncio.ensure_future(asyncio.gather(*(_run(c) for c in chunks))),
             job_id, stage="transcribing", ceiling=self._PROG_WA_TRANSCRIBE[1], bump=0.0,
         )
+        if timings is not None:
+            timings["transcribe"] = time.monotonic() - t_asr
 
         # ── 5. Wait for diarization ───────────────────────────────────
         turns: List[Dict] = []
+        t_diar = time.monotonic()
         if diar_task is not None:
             self._job_progress(job_id, self._PROG_WA_DIARIZE[0], stage="diarizing")
             while not diar_task.done():
@@ -950,12 +1091,17 @@ class TranscriptionService:
             logger.info(f"[{request_id}] Diarization: {len(turns)} turns, "
                         f"{len({t.get('speaker') for t in turns})} speakers")
             turns = await self._merge_clusters(audio, turns, speaker_hints, request_id, diagnostics)
+            if timings is not None:
+                # What was left to wait for once the chunks were transcribed
+                # (diarization runs alongside transcription), plus the merge.
+                timings["diarize"] = time.monotonic() - t_diar
         self._job_progress(job_id, self._PROG_WA_DIARIZE[1])
 
         # ── 6. Forced alignment → words ───────────────────────────────
         self._check_cancelled(job_id, "before alignment")
         self._job_progress(job_id, self._PROG_WA_ALIGN[0], stage="aligning")
-        aligner = self._get_aligner()
+        aligner = self._get_aligner() if align else None
+        t_align = time.monotonic()
         words: List[Dict] = []
         n_chunks = len(chunks)
         for i, chunk in enumerate(chunks):
@@ -976,6 +1122,8 @@ class TranscriptionService:
             words.extend(chunk_words)
             self._job_progress(job_id, self._lerp(self._PROG_WA_ALIGN, 0.9 * (i + 1) / n_chunks))
         words.sort(key=lambda w: w["start"])
+        if timings is not None:
+            timings["align"] = time.monotonic() - t_align
 
         # ── 7. Word → speaker, words → segments ───────────────────────
         if diagnostics is not None:
@@ -1012,6 +1160,7 @@ class TranscriptionService:
         max_speakers: Optional[int] = None,
         pipeline: Optional[str] = None,
         context_bias: Optional[List[str]] = None,
+        align: Optional[bool] = None,
     ):
         try:
             # If cancelled while still pending, skip entirely
@@ -1034,6 +1183,7 @@ class TranscriptionService:
                 max_speakers=max_speakers,
                 pipeline=pipeline,
                 context_bias=context_bias,
+                align=align,
             )
         except CancelledError:
             logger.info(f"[{request_id}] Job {job_id} cancelled")
