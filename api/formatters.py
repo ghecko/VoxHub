@@ -82,6 +82,8 @@ def format_transcription(
             body["words"] = [w for s in segments for w in s.get("words", [])]
         if meta.get("pipeline"):
             body["pipeline"] = meta["pipeline"]
+        if meta.get("transcript_mode"):
+            body["transcript_mode"] = meta["transcript_mode"]
         if meta.get("timings"):
             # VoxHub extension: seconds spent in each stage of the request.
             body["timings"] = meta["timings"]

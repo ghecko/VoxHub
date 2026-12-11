@@ -64,6 +64,25 @@ voxtral:small-24b-vllm:
     model_id: mistralai/Voxtral-Small-24B-2507
   enabled: false  # Large model, enable when needed
 
+# ── Cohere Transcribe 2 (Transformers) ───────────────────────────
+# Requires transformers>=5.27.0 and Python>=3.11. The per-request
+# transcript_mode form field selects "verbatim" (default) or "clean".
+cohere:transcribe-2.0:
+  module: core.transcribe_cohere
+  class: CohereTranscriber
+  args:
+    model_id: CohereLabs/cohere-transcribe-2.0
+    transcript_mode: verbatim
+  enabled: true
+
+cohere:transcribe-2.0-vllm:
+  module: core.transcribe_cohere_vllm
+  class: CohereVLLMTranscriber
+  args:
+    model_id: CohereLabs/cohere-transcribe-2.0-vllm
+    transcript_mode: verbatim
+  enabled: true
+
 # ── Whisper (OpenAI via Transformers) ──────────────────────────
 whisper:large-v3:
   module: core.transcribe_whisper

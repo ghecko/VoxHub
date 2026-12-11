@@ -24,7 +24,8 @@ Data layout (one stem per recording, any subset of the references)
       meeting1.txt         plain reference transcript                   → WER
 
 Hypotheses are saved under ``--out`` as ``<stem>.<pipeline>.<model>.json``
-(the raw verbose_json) so they can be re-scored or inspected later.
+(with an additional ``.<transcript_mode>`` suffix when one is requested) so
+they can be re-scored or inspected later.
 
 Adding a backend (e.g. VibeVoice-ASR)
 -------------------------------------
@@ -135,6 +136,10 @@ def main() -> int:
     ap.add_argument("--data", required=True, help="Folder with audio files and references")
     ap.add_argument("--pipeline", action="append", help="legacy | wordalign (repeatable; default both)")
     ap.add_argument("--model", action="append", help="Model spec (repeatable; default server default)")
+    ap.add_argument(
+        "--transcript-mode", action="append", choices=("verbatim", "clean"),
+        help="Cohere transcript style (repeatable to benchmark both; omitted = backend default)",
+    )
     ap.add_argument("--language", default=None)
     ap.add_argument("--extra", action="append", default=[], help="Extra form field key=value (repeatable)")
     ap.add_argument(
@@ -155,6 +160,8 @@ def main() -> int:
 
     pipelines = args.pipeline or ["legacy", "wordalign"]
     models = args.model or [None]
+    transcript_modes = args.transcript_mode or [None]
+    model_runs = [(model, mode) for model in models for mode in transcript_modes]
     extra = dict(kv.split("=", 1) for kv in args.extra)
     os.makedirs(args.out, exist_ok=True)
 
@@ -176,8 +183,10 @@ def main() -> int:
             if n_ref:
                 per_file_extra["num_speakers" if args.speakers_hint == "num" else "max_speakers"] = str(n_ref)
         for pipeline in pipelines:
-            for model in models:
+            for model, transcript_mode in model_runs:
                 tag = f"{os.path.basename(stem)}.{pipeline}.{(model or 'default').replace(':', '_').replace('/', '_')}"
+                if transcript_mode:
+                    tag += f".{transcript_mode}"
                 hyp_path = os.path.join(args.rescore or args.out, tag + ".json")
                 if args.rescore:
                     if not os.path.exists(hyp_path):
@@ -198,13 +207,15 @@ def main() -> int:
                         form["model"] = model
                     if args.language:
                         form["language"] = args.language
+                    if transcript_mode:
+                        form["transcript_mode"] = transcript_mode
                     print(f"[run ] {tag} ...", end="", flush=True)
                     t0 = time.time()
                     try:
                         hyp = _post(args.api, args.api_key, audio, form)
                     except Exception as e:
                         print(f" FAILED: {e}")
-                        rows.append({"file": os.path.basename(audio), "pipeline": pipeline, "model": model or "default", "error": str(e)})
+                        rows.append({"file": os.path.basename(audio), "pipeline": pipeline, "model": model or "default", "transcript_mode": transcript_mode, "error": str(e)})
                         continue
                     elapsed = round(time.time() - t0, 1)
                     hyp["_bench"] = {
@@ -215,6 +226,9 @@ def main() -> int:
                         json.dump(hyp, f, ensure_ascii=False, indent=1)
                     print(f" {elapsed}s")
                 row = {"file": os.path.basename(audio), "pipeline": hyp.get("pipeline", pipeline), "model": model or "default"}
+                effective_mode = hyp.get("transcript_mode") or transcript_mode
+                if effective_mode:
+                    row["transcript_mode"] = effective_mode
                 row.update(score(hyp, ref_segments, diar_ref, text_ref, args.collar))
                 dur = hyp.get("duration")
                 if elapsed and dur:
@@ -231,7 +245,7 @@ def main() -> int:
     with open(os.path.join(args.out, "results.json"), "w", encoding="utf-8") as f:
         json.dump(rows, f, ensure_ascii=False, indent=1)
 
-    cols = ["file", "pipeline", "model", "wer", "cpwer", "der", "der_miss", "der_fa", "der_conf", "der_turns", "merges", "n_speakers", "n_segments", "vad_s", "asr_s", "align_s", "rtf", "elapsed_s"]
+    cols = ["file", "pipeline", "model", "transcript_mode", "wer", "cpwer", "der", "der_miss", "der_fa", "der_conf", "der_turns", "merges", "n_speakers", "n_segments", "vad_s", "asr_s", "align_s", "rtf", "elapsed_s"]
     present = [c for c in cols if any(c in r for r in rows)]
     widths = {c: max(len(c), *(len(str(r.get(c, ""))) for r in rows)) for c in present}
     print()

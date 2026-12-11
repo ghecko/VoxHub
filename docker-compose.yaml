@@ -165,6 +165,66 @@ services:
       start_period: 120s
     restart: unless-stopped
 
+  # ─── Cohere Transcribe 2 vLLM backend (opt-in) ─────────────────
+  # Official multi-arch image (amd64 + arm64) published for Cohere ASR v2.
+  # On DGX Spark, the default 0.12 memory fraction reserves about 15 GiB of
+  # unified memory for the 2B BF16 model, KV cache and CUDA graphs.
+  cohere-vllm:
+    image: ${COHERE_VLLM_IMAGE:-vllm/vllm-openai:cohere-asr-v2}
+    profiles: ["cohere-vllm"]
+    container_name: cohere-vllm
+    hostname: cohere-vllm
+    cpuset: "${VOXHUB_CPUSET:-}"
+    entrypoint: ["vllm", "serve"]
+    command:
+      - "${COHERE_VLLM_MODEL_ID:-CohereLabs/cohere-transcribe-2.0-vllm}"
+      - "--served-model-name"
+      - "cohere"
+      - "--trust-remote-code"
+      - "--max-num-seqs"
+      - "${COHERE_VLLM_MAX_SEQS:-16}"
+      - "--max-num-batched-tokens"
+      - "${COHERE_VLLM_MAX_BATCH:-16384}"
+      - "--gpu-memory-utilization"
+      - "${COHERE_VLLM_GPU_MEM:-0.12}"
+      - "--kernel-config"
+      - '{"ir_op_priority":{"rms_norm":["vllm_c","native"],"fused_add_rms_norm":["vllm_c","native"]}}'
+      - "--compilation-config"
+      - '{"custom_ops":["none","+rotary_embedding","+silu_and_mul"],"max_cudagraph_capture_size":16,"decode_cudagraph_capture_request_sizes":[1,2,4,8,16]}'
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+    environment:
+      - HF_TOKEN=${HF_TOKEN}
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN}
+      - HF_HOME=/hf
+      - VLLM_USE_V2_MODEL_RUNNER=1
+      - VLLM_MAX_AUDIO_PREPROCESS_WORKERS=3
+      - VLLM_MAX_AUDIO_DECODE_DURATION_S=4000
+      - VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=700
+      - VLLM_MAX_AUDIO_DECODE_BYTES=536870912
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - multi_hf_cache:/hf
+    shm_size: "4gb"
+    ipc: host
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+    restart: unless-stopped
+
   # ─── VoxHub OpenAI-Compatible API ────────────────────────────
   voxhub-api:
     build:
@@ -227,6 +287,8 @@ services:
       # external vLLM deployments.
       - VOXTRAL_VLLM_URL=${VOXTRAL_VLLM_URL:-http://voxtral-vllm:8000/v1}
       - VOXTRAL_VLLM_API_KEY=${VOXTRAL_VLLM_API_KEY:-EMPTY}
+      - COHERE_VLLM_URL=${COHERE_VLLM_URL:-http://cohere-vllm:8000/v1}
+      - COHERE_VLLM_API_KEY=${COHERE_VLLM_API_KEY:-EMPTY}
     entrypoint: ["python", "server.py"]
     networks:
       - default            # keeps intra-project links working

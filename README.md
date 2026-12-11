@@ -102,12 +102,73 @@ docker compose exec backend wget -qO- http://voxhub-api:8000/v1/models
 | :--- | :--- | :--- | :--- |
 | **Voxtral** | `voxtral:mini-3b`, `voxtral:small-24b` | Transformers | Beats Whisper large-v3 on FLEURS/Common Voice, HQ French/English |
 | **Voxtral (vLLM)** | `voxtral:mini-3b-vllm`, `voxtral:small-24b-vllm` | vLLM (remote) | 3-10x throughput under load, paged attention |
+| **Cohere Transcribe 2** | `cohere:transcribe-2.0` | Transformers | 2B, 14 languages, verbatim/clean modes, native language detection |
+| **Cohere Transcribe 2 (vLLM)** | `cohere:transcribe-2.0-vllm` | vLLM (remote) | Official ASR v2 image, arm64/amd64, concurrent chunks, low API memory |
 | **Whisper** | `whisper:large-v3`, `whisper:turbo`, `whisper:small` | Transformers | Global benchmark leader, extreme throughput |
 | **Granite Speech** | `granite:1b-speech` | Transformers | IBM multilingual (en/fr/de/es/pt/ja), edge-friendly 1B |
 | **Moonshine** | `moonshine:base`, `moonshine:tiny` | Transformers | Ultra-low latency, CPU-efficient |
 | **Canary** | `canary:1b` | NeMo | SOTA accuracy, multi-task (ASR/translation) |
 
 Models are defined in `models.yaml` and loaded lazily on first request.
+
+### Cohere Transcribe 2: verbatim and clean
+
+`cohere:transcribe-2.0` uses the native Transformers implementation, which
+requires **Transformers 5.27+ and Python 3.11+**. It detects the language
+natively and accepts the optional `transcript_mode` form field: `verbatim`
+(the model default, including fillers and repetitions) or `clean` (without
+those disfluencies, usually preferable for dictation).
+
+```bash
+curl -X POST http://localhost:8000/v1/audio/transcriptions \
+  -F file=@audio/dictation.wav \
+  -F model=cohere:transcribe-2.0 \
+  -F language=fr \
+  -F transcript_mode=clean \
+  -F diarize=false \
+  -F align=false
+```
+
+The parameter is optional everywhere. Backends without this capability keep
+their existing behavior and return a warning rather than failing the request.
+Cohere does not support free-form prompts or speaker diarization; VoxHub's
+external diarization and word-alignment pipelines remain available.
+
+#### Cohere with vLLM on DGX Spark / GB10
+
+Use `cohere:transcribe-2.0-vllm` to keep the weights in a separate official
+vLLM container and transcribe chunks concurrently. The image
+`vllm/vllm-openai:cohere-asr-v2` has **arm64 and amd64 variants** and already
+contains the matching Python/vLLM stack: no host Python upgrade is needed.
+
+```bash
+# Cohere only
+docker compose --profile cohere-vllm up -d cohere-vllm
+
+# Or Voxtral + Cohere + the API, for an A/B benchmark on the same GPU
+docker compose --profile vllm --profile cohere-vllm up -d \
+  voxhub-api voxtral-vllm cohere-vllm
+
+curl -X POST http://localhost:8000/v1/audio/transcriptions \
+  -F file=@audio/dictation.wav \
+  -F model=cohere:transcribe-2.0-vllm \
+  -F language=fr -F transcript_mode=clean \
+  -F diarize=false -F align=false
+```
+
+The 2B BF16 weights occupy about **4 GiB** before activations/cache. On the
+128 GiB unified-memory Spark, `COHERE_VLLM_GPU_MEM=0.12` gives vLLM a budget
+of about **15 GiB** for weights, KV cache, activations and CUDA graphs. This is
+a reservation budget, not a measured footprint. The default limits concurrency
+to 16 sequences (instead of the upstream 1024) to avoid a large graph/cache
+allocation during the first A/B run. Check the actual weight/cache lines and
+total GPU memory with:
+
+```bash
+docker logs cohere-vllm 2>&1 | grep -Ei 'weight|kv cache|memory|startup complete'
+nvidia-smi
+docker stats cohere-vllm
+```
 
 > **Granite Speech note:** the model bundles a LoRA adapter that transformers
 > enables during inference, so `peft` is required (already listed in
@@ -237,7 +298,7 @@ Backends that need an explicit language hint (Granite Speech, Canary
 multilingual mode, etc.) get one automatically: when a request omits
 `language` (or passes `auto`), VoxHub probes the first 30 seconds of audio
 with **whisper-tiny** and forwards the detected ISO-639-1 code to the active
-backend. **Whisper and Voxtral backends are skipped** — both detect language
+backend. **Whisper, Voxtral and Cohere backends are skipped** — they detect language
 natively and re-running detection would only add latency.
 
 The probe model is small (~75 MB), loads in about a second on first use, and
@@ -415,6 +476,13 @@ python test_jobs.py audio/your_audio_file.mp3
 | `VOXTRAL_VLLM_MAX_BATCH` | `8192` | `--max-num-batched-tokens` passed to vLLM |
 | `VOXTRAL_VLLM_MAX_SEQS` | `16` | `--max-num-seqs` passed to vLLM |
 | `VOXTRAL_VLLM_GPU_MEM` | `0.90` | `--gpu-memory-utilization` passed to vLLM. **DGX Spark / GB10:** the unified memory is reported as GPU memory, so use an absolute budget such as `0.12` (~15 GiB); 0.90 fails at startup with `Free memory ... is less than desired GPU memory utilization`. |
+| `COHERE_VLLM_URL` | `http://cohere-vllm:8000/v1` | Base URL used by `cohere:transcribe-2.0-vllm` |
+| `COHERE_VLLM_API_KEY` | `EMPTY` | Optional API key of the Cohere vLLM server |
+| `COHERE_VLLM_IMAGE` | `vllm/vllm-openai:cohere-asr-v2` | Official Cohere ASR v2 image (arm64 + amd64), Python included |
+| `COHERE_VLLM_MODEL_ID` | `CohereLabs/cohere-transcribe-2.0-vllm` | HF model id served by the `cohere-vllm` container |
+| `COHERE_VLLM_MAX_SEQS` | `16` | Maximum concurrent sequences; conservative initial Spark setting |
+| `COHERE_VLLM_MAX_BATCH` | `16384` | `--max-num-batched-tokens` passed to Cohere vLLM |
+| `COHERE_VLLM_GPU_MEM` | `0.12` | vLLM unified-memory budget on DGX Spark (~15 GiB), including weights/cache/graphs |
 
 > **Tip — Language Detection**: Whisper models auto-detect the spoken language by default. If you're getting translated output (e.g., English text for French audio), set the `language` parameter explicitly in your request.
 

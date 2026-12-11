@@ -39,6 +39,7 @@ Transcribe an audio file. OpenAI-compatible — any client that works with the O
 | `language` | string | no | Auto-detect | ISO 639-1 language code (e.g. `fr`, `en`, `de`). Forces the model to transcribe in the given language instead of auto-detecting. Useful when auto-detect produces translations instead of transcriptions. |
 | `prompt` | string | no | `null` | Optional text to guide the model's style or vocabulary. Works like OpenAI's `prompt` parameter. |
 | `context_bias` | string (repeatable) | no | `null` | Terms to bias recognition towards, one form field per term (Mistral's format). Accepted for forward compatibility: no current backend supports it, so it is ignored and a `context_bias ignored` warning is added to the result. |
+| `transcript_mode` | string | no | Backend default (`verbatim` for Cohere) | `verbatim` keeps fillers and repetitions; `clean` removes them. Supported by `cohere:transcribe-2.0` and `cohere:transcribe-2.0-vllm`; optional for every other backend, which accepts and ignores it with a warning. |
 | `response_format` | string | no | `json` | Output format. One of: `json`, `verbose_json`, `text`, `srt`, `vtt`, `vtt_json`. See [Response Formats](#response-formats). |
 | `temperature` | float | no | `0.0` | Sampling temperature (0.0–1.0). Higher values produce more varied output. |
 | `timestamp_granularities[]` | string[] | no | `["segment"]` | Timestamp detail level. Values: `segment`, `word`. With `word`, `verbose_json` carries a `words` array per segment (and a flat top-level `words`). Word timestamps are produced by the `wordalign` pipeline only. |
@@ -114,7 +115,7 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
 }
 ```
 
-> **Note:** `speaker`, `confidence`, `words`, `pipeline` and `warnings` are VoxHub extensions not present in the OpenAI API. `language` is the code detected by the language probe (or the one you passed), `duration` is the real audio duration. `confidence` (0-1) is the mean CTC alignment score of the segment's words and is only present on the `wordalign` pipeline; `words` only when `timestamp_granularities[]=word` was requested. `avg_logprob`, `compression_ratio` and `no_speech_prob` are kept for OpenAI compatibility and return `0.0`.
+> **Note:** `speaker`, `confidence`, `words`, `pipeline`, `transcript_mode` and `warnings` are VoxHub extensions not present in the OpenAI API. `transcript_mode` is present for backends that support it (currently Cohere). `language` is the code detected by the language probe (or the one you passed), `duration` is the real audio duration. `confidence` (0-1) is the mean CTC alignment score of the segment's words and is only present on the `wordalign` pipeline; `words` only when `timestamp_granularities[]=word` was requested. `avg_logprob`, `compression_ratio` and `no_speech_prob` are kept for OpenAI compatibility and return `0.0`.
 
 > `timings` (VoxHub extension) gives the seconds spent in each stage of the request: `queue` (waiting for a free slot while another transcription runs), `load_audio`, `model`, `language`, `aligner_load`, `vad`, `transcribe`, `diarize` (what was left to wait for once the chunks were transcribed), `align`, `embeddings` and `total`. Stages that did not run are absent. Two more values split `vad` (wordalign pipeline): `vad_wait`, the time before a worker thread picked the VAD up, and `vad_cpu`, the CPU time that thread spent on it. Silero takes about 10 ms of CPU per second of audio; a `vad` well above `vad_wait + vad_cpu` means the thread was kept waiting instead of computing.
 
@@ -202,6 +203,7 @@ Same as `/v1/audio/transcriptions`, except `temperature` and `timestamp_granular
 | `language` | string | no | Auto-detect | ISO 639-1 language code |
 | `prompt` | string | no | `null` | Style/vocabulary hint |
 | `context_bias` | string (repeatable) | no | `null` | Terms to bias recognition towards (see above) |
+| `transcript_mode` | string | no | Backend default | `verbatim` or `clean` (Cohere only; ignored with a warning elsewhere) |
 | `response_format` | string | no | `json` | Output format for the eventual result |
 | `diarize` | bool | no | Server default | Enable/disable diarization |
 | `vad_mode` | string | no | Server default | VAD strategy (legacy pipeline): `silero`, `pyannote`, `hybrid`, `none` |
@@ -509,6 +511,8 @@ Models follow the `family:variant` naming convention. Available models (from `mo
 | `voxtral:mini-3b-vllm` | Voxtral (Mistral, vLLM) | Same weights served by the `voxtral-vllm` container. Higher throughput; requires `docker compose --profile vllm up`. |
 | `voxtral:small-24b` | Voxtral (Mistral, transformers) | High quality, large model (disabled by default) |
 | `voxtral:small-24b-vllm` | Voxtral (Mistral, vLLM) | High-quality model served remotely via vLLM (disabled by default) |
+| `cohere:transcribe-2.0` | Cohere Transcribe 2 (Transformers) | 2B, 14 languages, native `verbatim`/`clean` modes; requires Transformers 5.27+ and Python 3.11+ |
+| `cohere:transcribe-2.0-vllm` | Cohere Transcribe 2 (vLLM) | Same features served by the `cohere-vllm` container (`--profile cohere-vllm`); remote chunks, no model memory in the API process |
 | `moonshine:base` | Moonshine (UsefulSensors) | Ultra-low latency, **English only** |
 | `moonshine:tiny` | Moonshine (UsefulSensors) | Minimal footprint (disabled by default) |
 | `canary:1b` | Canary (NVIDIA NeMo) | SOTA accuracy, multi-task |

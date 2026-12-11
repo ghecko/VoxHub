@@ -56,6 +56,11 @@ python bench/run_bench.py --data bench/data --speakers-from-ref
 
 # pass any extra form field to the API (VAD mode, a global speaker hint...)
 python bench/run_bench.py --data bench/data --extra vad_mode=none
+
+# Cohere Transcribe 2 vLLM: benchmark verbatim and clean as distinct runs
+# (start it first: docker compose --profile cohere-vllm up -d cohere-vllm)
+python bench/run_bench.py --data bench/data --model cohere:transcribe-2.0-vllm \
+  --pipeline wordalign --transcript-mode verbatim --transcript-mode clean
 ```
 
 Raw `verbose_json` hypotheses land in `bench/results/last/` next to a

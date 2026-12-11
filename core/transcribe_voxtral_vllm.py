@@ -172,6 +172,9 @@ class VoxtralVLLMTranscriber(BaseTranscriber):
         default rarely needs to change.
     """
 
+    _SERVICE_NAME = "voxtral-vllm"
+    _PROFILE_NAME = "vllm"
+
     def __init__(
         self,
         model_id: str = "mistralai/Voxtral-Mini-3B-2507",
@@ -269,8 +272,8 @@ class VoxtralVLLMTranscriber(BaseTranscriber):
             # the first transcription request surface a cryptic error.
             raise RuntimeError(
                 f"Cannot reach vLLM server at {self.base_url}: {e}. "
-                f"Is the 'voxtral-vllm' service running? "
-                f"Start it with: docker compose --profile vllm up -d voxtral-vllm"
+                f"Is the '{self._SERVICE_NAME}' service running? "
+                f"Start it with: docker compose --profile {self._PROFILE_NAME} up -d {self._SERVICE_NAME}"
             ) from e
 
     # ── Inference ──────────────────────────────────────────────────────

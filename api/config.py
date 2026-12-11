@@ -195,8 +195,8 @@ class ServerConfig(BaseSettings):
 
     # Automatic language detection. When the request has no `language` (or
     # passes "auto"), VoxHub probes the first 30s with a small Whisper model
-    # and forwards the detected ISO code to the active backend. Whisper
-    # backends are skipped (they detect internally).
+    # and forwards the detected ISO code to the active backend. Whisper,
+    # Voxtral and Cohere backends are skipped (they detect internally).
     auto_detect_language: bool = Field(
         default=True,
         description="Auto-detect spoken language for backends that need a hint",

@@ -38,7 +38,7 @@ def normalize_model_spec(model_spec: str) -> str:
 
     if ":" not in model_spec:
         # Fuzzy match: try common providers
-        for provider in ["whisper", "moonshine", "voxtral", "canary"]:
+        for provider in ["whisper", "moonshine", "voxtral", "cohere", "canary"]:
             if f"{provider}:{model_spec}" in models:
                 return f"{provider}:{model_spec}"
     
