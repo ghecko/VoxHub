@@ -3,6 +3,10 @@ outputs/
 
 # Downloaded models
 models/
+.cache/
+
+# Local development environments
+.venv/
 
 # Python cache
 __pycache__/

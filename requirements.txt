@@ -7,7 +7,8 @@ pyyaml
 mistral-common
 numpy
 soundfile
-transformers>=4.49.0
+transformers>=4.49.0; python_version < "3.11"
+transformers>=5.27.0; python_version >= "3.11"  # Cohere Transcribe 2
 accelerate
 peft  # Required by ibm-granite/granite-4.0-1b-speech (bundled LoRA adapter)
 fastsafetensors>=0.1.10

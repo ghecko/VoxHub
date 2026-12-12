@@ -28,7 +28,7 @@ COPY requirements.txt ./
 RUN printf 'torch>=0.0.0\ntorchaudio>=0.0.0\ntorchvision>=0.0.0\n' > /tmp/overrides.txt && \
     uv pip install --no-cache-dir --override /tmp/overrides.txt -r requirements.txt && \
     uv pip install --override /tmp/overrides.txt 'nemo_toolkit[asr]' && \
-    uv pip install --force-reinstall 'transformers>=4.49.0' && \
+    uv pip install --force-reinstall 'transformers>=5.27.0' && \
     rm -f /tmp/overrides.txt
 
 # The base image's transformer_engine has a cuBLAS ABI mismatch that

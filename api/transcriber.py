@@ -350,7 +350,7 @@ class TranscriptionService:
     # entering the transcription loop, which resets the stale-job timer
     # in polling consumers.
 
-    _NATIVE_LID_PREFIXES = ("whisper:", "voxtral:")
+    _NATIVE_LID_PREFIXES = ("whisper:", "voxtral:", "cohere:")
 
     def _job_progress(self, job_id: Optional[str], progress: float,
                       stage: Optional[str] = None, **extra):
@@ -419,6 +419,14 @@ class TranscriptionService:
         cpu = time.thread_time()
         return fn(*args), waited, time.thread_time() - cpu
 
+    @staticmethod
+    def _transcribe_backend_segment(transcriber, audio, language, context, transcript_mode):
+        """Call a backend without imposing Cohere-only options on the others."""
+        kwargs = {"language": language, "context": context}
+        if getattr(transcriber, "supports_transcript_mode", False):
+            kwargs["transcript_mode"] = transcript_mode
+        return transcriber.transcribe_segment(audio, **kwargs)
+
     def _fast_speech_regions(self, audio, sampling_rate: int):
         """Speech regions for a fast-lane request, on that lane's own Silero
         instance, one request at a time (a dictation takes it about 10 ms
@@ -454,7 +462,7 @@ class TranscriptionService:
                                probe: bool = True) -> tuple:
         """Return (language_hint_for_backend, detected_language_for_response).
 
-        Backends with native LID (whisper, voxtral) never receive a hint we
+        Backends with native LID (whisper, voxtral, cohere) never receive a hint we
         derived from the probe — they are better at it than whisper-base —
         but we still report the detected code in the response so consumers
         get a real ``language`` field instead of "unknown". ``probe=False``
@@ -547,6 +555,7 @@ class TranscriptionService:
         pipeline: Optional[str] = None,
         context_bias: Optional[List[str]] = None,
         align: Optional[bool] = None,
+        transcript_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Transcribe *audio_path* and return a result dict::
 
@@ -622,6 +631,14 @@ class TranscriptionService:
                     f"{model_spec} does not support it"
                 )
                 warnings.append(f"context_bias ignored: {model_spec} does not support biasing")
+            if transcript_mode and not getattr(asr_model, "supports_transcript_mode", False):
+                logger.info(
+                    f"[{request_id}] transcript_mode={transcript_mode} ignored: "
+                    f"{model_spec} does not support it"
+                )
+                warnings.append(
+                    f"transcript_mode ignored: {model_spec} does not support verbatim/clean modes"
+                )
 
             # ── 1b. Language detection ────────────────────────────────
             t_stage = time.monotonic()
@@ -655,6 +672,7 @@ class TranscriptionService:
                     audio, model_spec, lang_hint, prompt, diarize,
                     request_id, job_id, speaker_hints, warnings, diagnostics,
                     align=not skip_align, timings=timings, fast=fast,
+                    transcript_mode=transcript_mode,
                 )
             else:
                 if diarize and vad_mode == "silero":
@@ -666,6 +684,7 @@ class TranscriptionService:
                 final_data = await self._run_legacy(
                     audio, model_spec, lang_hint, prompt, vad_mode, diarize,
                     request_id, job_id, speaker_hints, diagnostics,
+                    transcript_mode=transcript_mode,
                 )
                 timings["pipeline"] = time.monotonic() - t_pipeline
 
@@ -676,6 +695,10 @@ class TranscriptionService:
                 "pipeline": pipeline,
                 "warnings": warnings,
             }
+            if getattr(asr_model, "supports_transcript_mode", False):
+                result["transcript_mode"] = transcript_mode or getattr(
+                    asr_model, "transcript_mode", "verbatim"
+                )
             if diagnostics.get("turns"):
                 # Raw diarization turns (pyannote, before any per-pipeline
                 # processing). verbose_json exposes them as ``diarization``.
@@ -777,6 +800,7 @@ class TranscriptionService:
         vad_mode: str, diarize: bool, request_id: str, job_id: Optional[str],
         speaker_hints: Dict[str, Any],
         diagnostics: Optional[Dict[str, Any]] = None,
+        transcript_mode: Optional[str] = None,
     ) -> List[Dict]:
         # ── 2. VAD / Diarization ──────────────────────────────────────
         self._check_cancelled(job_id, "before VAD")
@@ -871,10 +895,12 @@ class TranscriptionService:
                     context = current_context
 
             text = await asyncio.to_thread(
-                transcriber.transcribe_segment,
+                self._transcribe_backend_segment,
+                transcriber,
                 segment_audio,
-                language=language,
-                context=context,
+                language,
+                context,
+                transcript_mode,
             )
 
             if i % 5 == 0 or i == len(segments) - 1:
@@ -917,6 +943,7 @@ class TranscriptionService:
         align: bool = True,
         timings: Optional[Dict[str, float]] = None,
         fast: bool = False,
+        transcript_mode: Optional[str] = None,
     ) -> List[Dict]:
         """Run pipeline B. ``diagnostics``, when given, receives the raw pyannote
         ``turns`` so the caller can expose them (bench DER, offline tuning of
@@ -1015,10 +1042,12 @@ class TranscriptionService:
                 # stop the queued ones from hitting vLLM.
                 self._check_cancelled(job_id, "during transcription")
                 text = await asyncio.to_thread(
-                    transcriber.transcribe_segment,
+                    self._transcribe_backend_segment,
+                    transcriber,
                     audio[s:e],
-                    language=language,
-                    context=_context_for(chunk["index"]),
+                    language,
+                    _context_for(chunk["index"]),
+                    transcript_mode,
                 )
             text = (text or "").strip()
             chunk_len = chunk["end"] - chunk["start"]
@@ -1161,6 +1190,7 @@ class TranscriptionService:
         pipeline: Optional[str] = None,
         context_bias: Optional[List[str]] = None,
         align: Optional[bool] = None,
+        transcript_mode: Optional[str] = None,
     ):
         try:
             # If cancelled while still pending, skip entirely
@@ -1184,6 +1214,7 @@ class TranscriptionService:
                 pipeline=pipeline,
                 context_bias=context_bias,
                 align=align,
+                transcript_mode=transcript_mode,
             )
         except CancelledError:
             logger.info(f"[{request_id}] Job {job_id} cancelled")

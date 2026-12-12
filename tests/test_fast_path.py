@@ -44,6 +44,19 @@ class _InProcessTranscriber(_Transcriber):
     is_remote = False
 
 
+class _ModeTranscriber(_Transcriber):
+    is_remote = False
+    supports_transcript_mode = True
+    transcript_mode = "verbatim"
+
+    def __init__(self):
+        self.received_modes = []
+
+    def transcribe_segment(self, audio, language=None, context=None, transcript_mode=None):
+        self.received_modes.append(transcript_mode)
+        return TEXT
+
+
 class _Aligner:
     def __init__(self):
         self.calls = 0
@@ -101,6 +114,7 @@ def service(monkeypatch):
     svc = transcriber.TranscriptionService(ServerConfig())
     svc._models["voxtral:stub"] = _Transcriber()
     svc._models["whisper:stub"] = _InProcessTranscriber()
+    svc._models["cohere:stub"] = _ModeTranscriber()
     svc._chunk_vad = _ChunkVad()
     svc._fast_chunk_vad = _ChunkVad()
     svc._aligner = _Aligner()
@@ -147,6 +161,26 @@ def test_default_path_still_aligns_and_probes(service):
     assert result["language"] == "fr"
     words = [w for s in result["segments"] for w in s["words"]]
     assert all(w["score"] == 0.9 for w in words)
+
+
+def test_transcript_mode_is_forwarded_only_to_supporting_backends(service):
+    result = _run(
+        service, model_spec="cohere:stub", transcript_mode="clean",
+        diarize=False, align=False,
+    )
+    assert service._models["cohere:stub"].received_modes == ["clean"]
+    assert result["transcript_mode"] == "clean"
+
+    # Older backends keep their historical signature and accept the request;
+    # the unsupported option is reported instead of raising TypeError.
+    result = _run(service, transcript_mode="clean", diarize=False, align=False)
+    assert any("transcript_mode ignored" in w for w in result["warnings"])
+
+
+def test_transcript_mode_can_be_omitted(service):
+    result = _run(service, model_spec="cohere:stub", diarize=False, align=False)
+    assert service._models["cohere:stub"].received_modes == [None]
+    assert result["transcript_mode"] == "verbatim"
 
 
 def test_align_false_is_ignored_when_diarizing(service):

@@ -18,6 +18,8 @@ class BaseTranscriber(ABC):
         # Voxtral-Mini-3B-2507 has no such input, and vLLM forwards only the
         # audio and language to Voxtral.
         self.supports_context_bias = False
+        # True for backends with a verbatim/clean transcript-style control.
+        self.supports_transcript_mode = False
         # True for HTTP-client backends (vLLM): chunks may be transcribed concurrently.
         self.is_remote = False
 

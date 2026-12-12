@@ -93,6 +93,7 @@ async def transcribe_audio(
     pipeline: Annotated[Optional[PipelineMode], Form()] = None,
     context_bias: Annotated[Optional[List[str]], Form()] = None,
     align: Annotated[Optional[bool], Form()] = None,
+    transcript_mode: Annotated[Optional[Literal["verbatim", "clean"]], Form()] = None,
 ):
     """
     OpenAI-compatible transcription endpoint.
@@ -104,6 +105,8 @@ async def transcribe_audio(
     to ``verbose_json`` (wordalign pipeline only). ``context_bias`` (one form
     field per term, as in Mistral's API) is accepted for backends that
     support biasing; with any other backend it is ignored with a warning.
+    ``transcript_mode`` (``verbatim`` | ``clean``) selects Cohere Transcribe's
+    output style and is likewise optional and ignored with a warning elsewhere.
     ``align=false`` is the fast path for dictation (diarization off): forced
     alignment and the informational language probe are skipped, timestamps
     are approximate. ``verbose_json`` carries per-stage ``timings`` (seconds).
@@ -136,6 +139,7 @@ async def transcribe_audio(
             pipeline=pipeline.value if pipeline else None,
             context_bias=context_bias,
             align=align,
+            transcript_mode=transcript_mode,
         )
 
         # 3. Format result
@@ -208,6 +212,7 @@ async def create_transcription_job(
     pipeline: Annotated[Optional[PipelineMode], Form()] = None,
     context_bias: Annotated[Optional[List[str]], Form()] = None,
     align: Annotated[Optional[bool], Form()] = None,
+    transcript_mode: Annotated[Optional[Literal["verbatim", "clean"]], Form()] = None,
 ):
     request_id = getattr(request.state, "request_id", "unknown")
     job_id = str(uuid.uuid4())
@@ -241,6 +246,7 @@ async def create_transcription_job(
         pipeline=pipeline.value if pipeline else None,
         context_bias=context_bias,
         align=align,
+        transcript_mode=transcript_mode,
     )
 
     return {

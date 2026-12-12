@@ -72,7 +72,10 @@ def run_transcription(audio, audio_duration, model_spec, vad_mode, segments, arg
         if (i + 1) % 5 == 0 or i == 0 or i == len(segments) - 1:
             console.print(f"  [{i+1}/{len(segments)}] @{seg['start']:.1f}s — Processing...")
             
-        text = transcriber.transcribe_segment(segment_audio, context=context)
+        transcribe_kwargs = {"context": context}
+        if getattr(transcriber, "supports_transcript_mode", False):
+            transcribe_kwargs["transcript_mode"] = args.transcript_mode
+        text = transcriber.transcribe_segment(segment_audio, **transcribe_kwargs)
 
         if not text:
             continue
@@ -132,6 +135,10 @@ def main():
         help=f"Model specifier, comma-separated list, or 'all'. Supported: {', '.join(list_supported_models())}"
     )
     parser.add_argument("--lang", default=None, help="Language code (e.g., 'fr', 'en', 'es', 'de') for transcription.")
+    parser.add_argument(
+        "--transcript-mode", choices=["verbatim", "clean"], default=None,
+        help="Transcript style for backends that support it (Cohere Transcribe 2); ignored otherwise."
+    )
     
     # VAD & Diarization
     parser.add_argument(
