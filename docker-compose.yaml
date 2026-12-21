@@ -167,8 +167,12 @@ services:
 
   # ─── Cohere Transcribe 2 vLLM backend (opt-in) ─────────────────
   # Official multi-arch image (amd64 + arm64) published for Cohere ASR v2.
-  # On DGX Spark, the default 0.12 memory fraction reserves about 15 GiB of
-  # unified memory for the 2B BF16 model, KV cache and CUDA graphs.
+  # GB10 profile measured on 2026-12-21: 8 sequences, 8192 batched tokens,
+  # 8 CUDA graphs and an explicit 384 MiB KV cache. It used about 5.9 GiB
+  # GPU after a 230 s file (12.45 GiB with the previous automatic KV cache),
+  # with 1.55 s warm latency versus 1.49 s previously. The explicit KV cache
+  # keeps the footprint predictable; GPU_MEM remains the startup free-memory
+  # guard rather than the KV cache size.
   cohere-vllm:
     image: ${COHERE_VLLM_IMAGE:-vllm/vllm-openai:cohere-asr-v2}
     profiles: ["cohere-vllm"]
@@ -182,15 +186,19 @@ services:
       - "cohere"
       - "--trust-remote-code"
       - "--max-num-seqs"
-      - "${COHERE_VLLM_MAX_SEQS:-16}"
+      - "${COHERE_VLLM_MAX_SEQS:-8}"
       - "--max-num-batched-tokens"
-      - "${COHERE_VLLM_MAX_BATCH:-16384}"
+      - "${COHERE_VLLM_MAX_BATCH:-8192}"
       - "--gpu-memory-utilization"
       - "${COHERE_VLLM_GPU_MEM:-0.12}"
+      # Explicit KV bytes avoid the multi-GiB automatic allocation. Remove
+      # this flag and its value to restore vLLM's automatic KV sizing.
+      - "--kv-cache-memory"
+      - "${COHERE_VLLM_KV_CACHE_BYTES:-402653184}"
       - "--kernel-config"
       - '{"ir_op_priority":{"rms_norm":["vllm_c","native"],"fused_add_rms_norm":["vllm_c","native"]}}'
       - "--compilation-config"
-      - '{"custom_ops":["none","+rotary_embedding","+silu_and_mul"],"max_cudagraph_capture_size":16,"decode_cudagraph_capture_request_sizes":[1,2,4,8,16]}'
+      - '{"custom_ops":["none","+rotary_embedding","+silu_and_mul"],"max_cudagraph_capture_size":${COHERE_VLLM_CUDAGRAPH_SIZE:-8},"decode_cudagraph_capture_request_sizes":${COHERE_VLLM_DECODE_CUDAGRAPHS:-[1,2,4,8]}}'
       - "--host"
       - "0.0.0.0"
       - "--port"

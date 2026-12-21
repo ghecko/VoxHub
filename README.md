@@ -156,13 +156,23 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
   -F diarize=false -F align=false
 ```
 
-The 2B BF16 weights occupy about **4 GiB** before activations/cache. On the
-128 GiB unified-memory Spark, `COHERE_VLLM_GPU_MEM=0.12` gives vLLM a budget
-of about **15 GiB** for weights, KV cache, activations and CUDA graphs. This is
-a reservation budget, not a measured footprint. The default limits concurrency
-to 16 sequences (instead of the upstream 1024) to avoid a large graph/cache
-allocation during the first A/B run. Check the actual weight/cache lines and
-total GPU memory with:
+The 2B BF16 weights occupy about **4 GiB** before activations/cache. The default
+GB10 profile, measured on 2026-12-21, uses **8 sequences, 8192 batched tokens,
+8 CUDA graphs and an explicit 384 MiB KV cache**
+(`COHERE_VLLM_KV_CACHE_BYTES=402653184`). On a 230 s test file it used about
+**5.9 GiB GPU**, versus **12.45 GiB** with the previous automatic KV cache
+(about 6.8 GiB). Warm latency was **1.55 s versus 1.49 s**, and four concurrent
+30 s dictations took **0.70–0.73 s per request versus 0.69 s**. These are
+measurements on one machine and workload, not guarantees; vLLM can also vary a
+few words between runs.
+
+`COHERE_VLLM_GPU_MEM=0.12` remains the startup free-memory guard (about 15 GiB
+on a 128 GiB Spark); the explicit `--kv-cache-memory` value controls the actual
+KV allocation instead of automatic sizing. The previous profile used 16
+sequences, 16384 tokens, 16 graphs and decode sizes `[1,2,4,8,16]`. Override the
+`COHERE_VLLM_*` variables to tune the profile, or remove `--kv-cache-memory`
+and its value from `docker-compose.yaml` to restore automatic KV sizing. Check
+the actual weight/cache lines and total GPU memory with:
 
 ```bash
 docker logs cohere-vllm 2>&1 | grep -Ei 'weight|kv cache|memory|startup complete'
@@ -466,7 +476,7 @@ python test_jobs.py audio/your_audio_file.mp3
 | `HF_TOKEN` | — | Required for Pyannote/hybrid VAD and gated models |
 | `VOXTRAL_VLLM_URL` | `http://voxtral-vllm:8000/v1` | Base URL of the vLLM server (used by `voxtral:*-vllm` models) |
 | `VOXTRAL_VLLM_API_KEY` | `EMPTY` | API key passed to the vLLM server (only needed if vLLM was started with `--api-key`) |
-| `VOXHUB_CPUSET` | *(all cores)* | CPU cores the `voxhub-api` and `voxtral-vllm` containers may run on, e.g. `5-9,15-19`. **DGX Spark / GB10:** set it to the fast cores, a request that wakes up on a slow one is several times slower. See "Machines with fast and slow cores" below; `python3 scripts/fast_cores.py` prints the value |
+| `VOXHUB_CPUSET` | *(all cores)* | CPU cores the `voxhub-api`, `voxtral-vllm` and `cohere-vllm` containers may run on, e.g. `5-9,15-19`. **DGX Spark / GB10:** set it to the fast cores, a request that wakes up on a slow one is several times slower. See "Machines with fast and slow cores" below; `python3 scripts/fast_cores.py` prints the value |
 | `VOXTRAL_VLLM_TIMEOUT` | `120` | HTTP timeout in seconds for vLLM transcription calls |
 | `VOXTRAL_VLLM_RETRIES` | `3` | Number of retry attempts on transient vLLM errors |
 | `VOXTRAL_VLLM_IMAGE` | `vllm/vllm-openai:latest` | Docker image for the `voxtral-vllm` service. Override when upstream doesn't support your GPU (e.g. Blackwell / GB10 — see "Using a custom vLLM image") |
@@ -480,9 +490,12 @@ python test_jobs.py audio/your_audio_file.mp3
 | `COHERE_VLLM_API_KEY` | `EMPTY` | Optional API key of the Cohere vLLM server |
 | `COHERE_VLLM_IMAGE` | `vllm/vllm-openai:cohere-asr-v2` | Official Cohere ASR v2 image (arm64 + amd64), Python included |
 | `COHERE_VLLM_MODEL_ID` | `CohereLabs/cohere-transcribe-2.0-vllm` | HF model id served by the `cohere-vllm` container |
-| `COHERE_VLLM_MAX_SEQS` | `16` | Maximum concurrent sequences; conservative initial Spark setting |
-| `COHERE_VLLM_MAX_BATCH` | `16384` | `--max-num-batched-tokens` passed to Cohere vLLM |
-| `COHERE_VLLM_GPU_MEM` | `0.12` | vLLM unified-memory budget on DGX Spark (~15 GiB), including weights/cache/graphs |
+| `COHERE_VLLM_MAX_SEQS` | `8` | `--max-num-seqs` passed to Cohere vLLM; measured GB10 balance between footprint and concurrent latency |
+| `COHERE_VLLM_MAX_BATCH` | `8192` | `--max-num-batched-tokens` passed to Cohere vLLM |
+| `COHERE_VLLM_KV_CACHE_BYTES` | `402653184` | Explicit 384 MiB KV cache passed as `--kv-cache-memory`; remove the Compose flag to restore automatic sizing |
+| `COHERE_VLLM_CUDAGRAPH_SIZE` | `8` | `max_cudagraph_capture_size` in Cohere vLLM's compilation config |
+| `COHERE_VLLM_DECODE_CUDAGRAPHS` | `[1,2,4,8]` | Decode CUDA graph request sizes in Cohere vLLM's compilation config |
+| `COHERE_VLLM_GPU_MEM` | `0.12` | Startup free-memory guard on DGX Spark (~15 GiB); the explicit KV cache value controls KV allocation |
 
 > **Tip — Language Detection**: Whisper models auto-detect the spoken language by default. If you're getting translated output (e.g., English text for French audio), set the `language` parameter explicitly in your request.
 
