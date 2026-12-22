@@ -1,8 +1,13 @@
 # VoxHub
 
-**Multi-model transcription platform with an OpenAI-compatible API.** Run Voxtral, Whisper, Granite Speech, Moonshine, and Canary side-by-side — with advanced VAD, speaker diarization, and optional benchmarking. Optimized for NVIDIA Blackwell (GB10/GX10), CUDA, ROCm, and CPU.
+**Multi-model transcription platform with an OpenAI-compatible API.** Run Cohere Transcribe 2, Voxtral, Whisper, Granite Speech, Moonshine, and Canary side-by-side — with VAD, speaker diarization, word alignment, and benchmarking. Optimized for NVIDIA Blackwell (GB10/GX10), CUDA, ROCm, and CPU.
 
----
+<p align="center">
+  <img src="https://img.shields.io/badge/API-OpenAI--compatible-10a37f" alt="OpenAI-compatible API">
+  <img src="https://img.shields.io/badge/ASR-Multi--model-6e56cf" alt="Multi-model ASR">
+  <img src="https://img.shields.io/badge/Deploy-Docker-2496ed" alt="Docker deployment">
+  <img src="https://img.shields.io/badge/Hardware-GB10%20%7C%20CUDA%20%7C%20ROCm%20%7C%20CPU-0b6e4f" alt="Supported hardware">
+</p>
 
 ## What VoxHub Does
 
@@ -10,18 +15,21 @@ VoxHub is an API-first transcription platform that lets you swap ASR backends wi
 
 Under the hood, VoxHub orchestrates multiple transcription engines through a unified pipeline: audio loading, VAD segmentation, model inference, segment merging, and multi-format output — all configurable per request.
 
----
-
 ## Quick Start
 
-### Docker (Recommended)
+### Docker (recommended)
 
 ```bash
-# Build the image
-docker compose build voxhub-api
+docker compose up -d --build voxhub-api
+```
 
-# Start the API server on port 8000
-docker compose up voxhub-api
+### Test it
+
+```bash
+curl -X POST http://localhost:8000/v1/audio/transcriptions \
+  -F file=@audio/meeting.mp3 \
+  -F model=whisper:turbo \
+  -F response_format=verbose_json
 ```
 
 ### Manual
@@ -32,14 +40,27 @@ pip install -r requirements.txt
 python server.py
 ```
 
-### Test It
+## Choose Your Setup
 
-```bash
-curl -X POST http://localhost:8000/v1/audio/transcriptions \
-  -F file=@audio/meeting.mp3 \
-  -F model=whisper:turbo \
-  -F response_format=verbose_json
-```
+| Setup | Best for | Model weights in the VoxHub API | Guide |
+| :--- | :--- | :--- | :--- |
+| **Transformers** | Simplest setup, development and low volume | Loaded lazily in the API process | [Supported models](#supported-models) |
+| **vLLM Compose** | Concurrent chunks and production use | None — remote vLLM container | [Cohere](#cohere-deployment) · [Voxtral](#enabling-the-vllm-backend) |
+| **Standalone vLLM** | Using the OpenAI audio API without VoxHub | None | [Launcher and examples](docs/cohere-vllm-deployment.md#2-standalone-vllm-without-voxhub) |
+| **llama-swap** | On-demand ASR beside an LLM | None | [YAML example and reload notes](docs/cohere-vllm-deployment.md#3-llama-swap-on-demand-loading) |
+
+## Contents
+
+| Start | Deploy | Operate |
+| :--- | :--- | :--- |
+| [Quick start](#quick-start) | [Supported models](#supported-models) | [API reference](#api-reference) |
+| [Pipelines](#pipelines) | [Cohere deployment](#cohere-deployment) | [Configuration](#configuration) |
+| [Benchmarking](#benchmarking) | [Deployment examples](docs/cohere-vllm-deployment.md) | [Architecture](#architecture) |
+
+---
+
+<details>
+<summary><strong>Cross-project networking (OpenHiNotes)</strong></summary>
 
 ### Cross-project networking
 
@@ -94,6 +115,8 @@ docker compose exec backend wget -qO- http://voxhub-api:8000/v1/models
 > directly or via Caddy — from outside the host. `hinotes-internal` is a
 > private bridge that nothing on the LAN can route to.
 
+</details>
+
 ---
 
 ## Supported Models
@@ -134,6 +157,8 @@ their existing behavior and return a warning rather than failing the request.
 Cohere does not support free-form prompts or speaker diarization; VoxHub's
 external diarization and word-alignment pipelines remain available.
 
+<a id="cohere-deployment"></a>
+
 #### Cohere with vLLM on DGX Spark / GB10
 
 Use `cohere:transcribe-2.0-vllm` to keep the weights in a separate official
@@ -141,8 +166,18 @@ vLLM container and transcribe chunks concurrently. The image
 `vllm/vllm-openai:cohere-asr-v2` has **arm64 and amd64 variants** and already
 contains the matching Python/vLLM stack: no host Python upgrade is needed.
 
+**Run it your way:** [VoxHub Compose](#cohere-deployment) ·
+[standalone vLLM](docs/cohere-vllm-deployment.md#2-standalone-vllm-without-voxhub) ·
+[llama-swap](docs/cohere-vllm-deployment.md#3-llama-swap-on-demand-loading) ·
+[full deployment guide](docs/cohere-vllm-deployment.md).
+Ready-to-use examples: [shell launcher](docs/examples/cohere-vllm-standalone.sh) ·
+[llama-swap YAML](docs/examples/cohere-llama-swap.yaml).
+
 ```bash
-# Cohere only
+# API + Cohere
+docker compose --profile cohere-vllm up -d --build voxhub-api cohere-vllm
+
+# Or only the Cohere server
 docker compose --profile cohere-vllm up -d cohere-vllm
 
 # Or Voxtral + Cohere + the API, for an A/B benchmark on the same GPU
@@ -155,6 +190,9 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
   -F language=fr -F transcript_mode=clean \
   -F diarize=false -F align=false
 ```
+
+<details>
+<summary><strong>GB10 memory profile, tuning and logs</strong></summary>
 
 The 2B BF16 weights occupy about **4 GiB** before activations/cache. The default
 GB10 profile, measured on 2026-12-21, uses **8 sequences, 8192 batched tokens,
@@ -179,6 +217,10 @@ docker logs cohere-vllm 2>&1 | grep -Ei 'weight|kv cache|memory|startup complete
 nvidia-smi
 docker stats cohere-vllm
 ```
+
+When VoxHub runs in Docker, use the container alias `http://cohere-vllm:8000/v1` on a shared network; `127.0.0.1` only refers to the host when used from the host. See the [deployment guide](docs/cohere-vllm-deployment.md) for standalone and llama-swap URLs.
+
+</details>
 
 > **Granite Speech note:** the model bundles a LoRA adapter that transformers
 > enables during inference, so `peft` is required (already listed in
@@ -456,6 +498,9 @@ python test_jobs.py audio/your_audio_file.mp3
 
 ### Environment Variables (.env)
 
+<details>
+<summary><strong>Show the environment variable reference</strong></summary>
+
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VOXHUB_MODEL` | `whisper:turbo` | Default transcription model |
@@ -498,6 +543,11 @@ python test_jobs.py audio/your_audio_file.mp3
 | `COHERE_VLLM_GPU_MEM` | `0.12` | Startup free-memory guard on DGX Spark (~15 GiB); the explicit KV cache value controls KV allocation |
 
 > **Tip — Language Detection**: Whisper models auto-detect the spoken language by default. If you're getting translated output (e.g., English text for French audio), set the `language` parameter explicitly in your request.
+
+</details>
+
+<details>
+<summary><strong>CPU pinning on hybrid CPUs (GB10 and similar)</strong></summary>
 
 ### Machines with fast and slow cores (DGX Spark / GB10, hybrid CPUs)
 
@@ -567,6 +617,8 @@ Silero: 304 windows in 0.826s on uvloop_0 (core 2 -> 5), 129 over 5 ms, slowest 
 
 Other signs: `timings.vad` far above 10 to 20 ms per second of audio, or
 `nvidia-smi` showing the GPU well below 100 % while a transcription runs.
+
+</details>
 
 ### CLI Flags
 
