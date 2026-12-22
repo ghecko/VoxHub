@@ -1,0 +1,37 @@
+# Minimal llama-swap configuration for Cohere Transcribe 2.
+# Validate with: llama-swap -config docs/examples/cohere-llama-swap.yaml -validate
+# The named Docker volume is created automatically on first start.
+healthCheckTimeout: 500
+
+macros:
+  "cohere-server": >
+    docker run --init --rm --gpus all
+    --ipc=host --shm-size=4g
+    --name ${MODEL_ID}
+    -p 127.0.0.1:${PORT}:8000
+    -e HF_HOME=/hf
+    -e VLLM_USE_V2_MODEL_RUNNER=1
+    -e VLLM_MAX_AUDIO_PREPROCESS_WORKERS=3
+    -e VLLM_MAX_AUDIO_DECODE_DURATION_S=4000
+    -e VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=700
+    -e VLLM_MAX_AUDIO_DECODE_BYTES=536870912
+    -v cohere-hf-cache:/hf
+    vllm/vllm-openai:cohere-asr-v2
+
+models:
+  cohere-vllm:
+    proxy: "http://127.0.0.1:${PORT}"
+    cmdStop: "docker stop ${MODEL_ID}"
+    checkEndpoint: /health
+    cmd: |
+      ${cohere-server}
+      CohereLabs/cohere-transcribe-2.0-vllm
+      --served-model-name cohere
+      --trust-remote-code
+      --max-num-seqs 8
+      --max-num-batched-tokens 8192
+      --gpu-memory-utilization 0.12
+      --kv-cache-memory-bytes 402653184
+      --kernel-config '{"ir_op_priority":{"rms_norm":["vllm_c","native"],"fused_add_rms_norm":["vllm_c","native"]}}'
+      --compilation-config '{"custom_ops":["none","+rotary_embedding","+silu_and_mul"],"max_cudagraph_capture_size":8,"decode_cudagraph_capture_request_sizes":[1,2,4,8]}'
+      --host 0.0.0.0 --port 8000
