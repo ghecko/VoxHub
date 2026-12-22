@@ -22,7 +22,7 @@ def test_standalone_launcher_defaults():
     assert 'DECODE_CUDAGRAPHS="${COHERE_VLLM_DECODE_CUDAGRAPHS:-[1,2,4,8]}"' in script
     assert 'BIND_ADDRESS="${COHERE_VLLM_BIND_ADDRESS:-127.0.0.1}"' in script
     assert 'NETWORK_ALIAS="${COHERE_VLLM_NETWORK_ALIAS:-cohere-vllm}"' in script
-    assert "--kv-cache-memory \"$KV_CACHE_BYTES\"" in script
+    assert "--kv-cache-memory-bytes \"$KV_CACHE_BYTES\"" in script
 
 
 def test_standalone_launcher_builds_a_valid_command(tmp_path):
@@ -45,7 +45,7 @@ def test_standalone_launcher_builds_a_valid_command(tmp_path):
             "COHERE_VLLM_NETWORK_ALIAS": "cohere-doc-test",
             "COHERE_VLLM_CPUSET": "5-9,15-19",
             "COHERE_HF_OFFLINE": "1",
-            "HF_TOKEN": "",
+            "HF_TOKEN": "hf_secret_for_test",
         }
     )
     result = subprocess.run(
@@ -68,9 +68,12 @@ def test_standalone_launcher_builds_a_valid_command(tmp_path):
     assert argument("--cpuset-cpus") == "5-9,15-19"
     assert argument("--max-num-seqs") == "8"
     assert argument("--max-num-batched-tokens") == "8192"
-    assert argument("--kv-cache-memory") == "402653184"
+    assert argument("--kv-cache-memory-bytes") == "402653184"
     assert "HF_HUB_OFFLINE=1" in args
-    assert not any(arg.startswith("HF_TOKEN=") for arg in args)
+    # The token is passed by name, never by value, on the docker command line.
+    assert "HF_TOKEN" in args
+    assert "HUGGING_FACE_HUB_TOKEN" in args
+    assert "hf_secret_for_test" not in result.stdout
 
     compilation = json.loads(argument("--compilation-config"))
     assert compilation["max_cudagraph_capture_size"] == 8
@@ -83,9 +86,11 @@ def test_llama_swap_example_uses_the_same_profile():
     command = config["macros"]["cohere-server"] + config["models"]["cohere-vllm"]["cmd"]
 
     assert "docker run --init --rm --gpus all" in command
+    # Localhost only: the server has no authentication.
+    assert "-p 127.0.0.1:${PORT}:8000" in command
     assert "--max-num-seqs 8" in command
     assert "--max-num-batched-tokens 8192" in command
-    assert "--kv-cache-memory 402653184" in command
+    assert "--kv-cache-memory-bytes 402653184" in command
     assert '"max_cudagraph_capture_size":8' in command
     assert '"decode_cudagraph_capture_request_sizes":[1,2,4,8]' in command
     assert config["models"]["cohere-vllm"]["checkEndpoint"] == "/health"

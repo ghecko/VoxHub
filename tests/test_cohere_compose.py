@@ -34,7 +34,7 @@ def test_gb10_memory_profile_defaults():
     assert _render(_argument(command, "--max-num-seqs")) == "8"
     assert _render(_argument(command, "--max-num-batched-tokens")) == "8192"
     assert _render(_argument(command, "--gpu-memory-utilization")) == "0.12"
-    assert int(_render(_argument(command, "--kv-cache-memory"))) == 384 * 1024 * 1024
+    assert int(_render(_argument(command, "--kv-cache-memory-bytes"))) == 384 * 1024 * 1024
 
     compilation = json.loads(_render(_argument(command, "--compilation-config")))
     assert compilation["max_cudagraph_capture_size"] == 8
@@ -59,7 +59,7 @@ def test_previous_profile_can_be_restored_with_overrides():
 
     assert _render(_argument(command, "--max-num-seqs"), overrides) == "16"
     assert _render(_argument(command, "--max-num-batched-tokens"), overrides) == "16384"
-    assert _render(_argument(command, "--kv-cache-memory"), overrides) == "7182171157"
+    assert _render(_argument(command, "--kv-cache-memory-bytes"), overrides) == "7182171157"
 
     compilation = json.loads(
         _render(_argument(command, "--compilation-config"), overrides)

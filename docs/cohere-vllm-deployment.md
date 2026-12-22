@@ -79,10 +79,10 @@ VOXHUB_MODEL=cohere:transcribe-2.0-vllm
 COHERE_VLLM_URL=http://127.0.0.1:5804/v1
 ```
 
-If VoxHub runs in Docker, put both containers on the same network instead:
+If VoxHub runs in Docker, put both containers on the same network instead. Start VoxHub first so that Compose creates `voxhub_default` itself: a network created by hand under that name triggers a warning, or an error with some Compose versions. The prefix is the Compose project name, by default the lowercase name of the repository folder.
 
 ```bash
-docker network create voxhub_default 2>/dev/null || true
+docker compose up -d voxhub-api
 COHERE_VLLM_NETWORK=voxhub_default ./docs/examples/cohere-vllm-standalone.sh
 ```
 
@@ -146,7 +146,7 @@ Add these lines to the `cohere-server` macro when needed:
 --network-alias cohere-vllm
 ```
 
-Create `voxhub_default` first if it does not exist. The example intentionally leaves them out so it also works as a minimal standalone configuration.
+Start VoxHub with Compose first so that `voxhub_default` exists; do not create it by hand. The example intentionally leaves them out so it also works as a minimal standalone configuration.
 
 ### Optional STT swap group
 
@@ -176,4 +176,4 @@ groups:
 
 ## Restore the previous profile
 
-The previous profile used 16 sequences, 16384 batched tokens, 16 graphs and decode sizes `[1,2,4,8,16]`, with automatic KV sizing. Restore those values in Compose, the standalone launcher or the llama-swap example. To restore automatic KV sizing, remove `--kv-cache-memory` and its value rather than setting a new byte count.
+The previous profile used 16 sequences, 16384 batched tokens, 16 graphs and decode sizes `[1,2,4,8,16]`, with automatic KV sizing. Restore those values in Compose, the standalone launcher or the llama-swap example. To restore automatic KV sizing, remove `--kv-cache-memory-bytes` and its value rather than setting a new byte count.

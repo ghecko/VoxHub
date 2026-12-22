@@ -36,7 +36,10 @@ args=(
 )
 
 if [[ -n "${HF_TOKEN:-}" ]]; then
-  args+=(-e HF_TOKEN="$HF_TOKEN" -e HUGGING_FACE_HUB_TOKEN="$HF_TOKEN")
+  # Pass the names only: docker reads the values from the environment, so the
+  # token does not show up in the process list.
+  export HF_TOKEN HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
+  args+=(-e HF_TOKEN -e HUGGING_FACE_HUB_TOKEN)
 fi
 if [[ "${COHERE_HF_OFFLINE:-0}" == "1" ]]; then
   args+=(-e HF_HUB_OFFLINE=1)
@@ -57,7 +60,7 @@ args+=(
   --max-num-seqs "$MAX_SEQS"
   --max-num-batched-tokens "$MAX_BATCH"
   --gpu-memory-utilization "$GPU_MEM"
-  --kv-cache-memory "$KV_CACHE_BYTES"
+  --kv-cache-memory-bytes "$KV_CACHE_BYTES"
   --kernel-config '{"ir_op_priority":{"rms_norm":["vllm_c","native"],"fused_add_rms_norm":["vllm_c","native"]}}'
   --compilation-config "{\"custom_ops\":[\"none\",\"+rotary_embedding\",\"+silu_and_mul\"],\"max_cudagraph_capture_size\":${CUDAGRAPH_SIZE},\"decode_cudagraph_capture_request_sizes\":${DECODE_CUDAGRAPHS}}"
   --host 0.0.0.0

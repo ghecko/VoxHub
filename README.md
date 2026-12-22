@@ -20,7 +20,20 @@ Under the hood, VoxHub orchestrates multiple transcription engines through a uni
 ### Docker (recommended)
 
 ```bash
+# Private network shared with OpenHiNotes; must exist even without OpenHiNotes
+docker network create hinotes-internal 2>/dev/null || true
 docker compose up -d --build voxhub-api
+```
+
+The API is **not** published on a host port by default. To call it from the
+host, as the examples below do, create a `docker-compose.override.yml` next to
+`docker-compose.yaml` and run the `up` command again:
+
+```yaml
+services:
+  voxhub-api:
+    ports:
+      - "127.0.0.1:8000:8000"
 ```
 
 ### Test it
@@ -205,10 +218,10 @@ measurements on one machine and workload, not guarantees; vLLM can also vary a
 few words between runs.
 
 `COHERE_VLLM_GPU_MEM=0.12` remains the startup free-memory guard (about 15 GiB
-on a 128 GiB Spark); the explicit `--kv-cache-memory` value controls the actual
+on a 128 GiB Spark); the explicit `--kv-cache-memory-bytes` value controls the actual
 KV allocation instead of automatic sizing. The previous profile used 16
 sequences, 16384 tokens, 16 graphs and decode sizes `[1,2,4,8,16]`. Override the
-`COHERE_VLLM_*` variables to tune the profile, or remove `--kv-cache-memory`
+`COHERE_VLLM_*` variables to tune the profile, or remove `--kv-cache-memory-bytes`
 and its value from `docker-compose.yaml` to restore automatic KV sizing. Check
 the actual weight/cache lines and total GPU memory with:
 
@@ -537,7 +550,7 @@ python test_jobs.py audio/your_audio_file.mp3
 | `COHERE_VLLM_MODEL_ID` | `CohereLabs/cohere-transcribe-2.0-vllm` | HF model id served by the `cohere-vllm` container |
 | `COHERE_VLLM_MAX_SEQS` | `8` | `--max-num-seqs` passed to Cohere vLLM; measured GB10 balance between footprint and concurrent latency |
 | `COHERE_VLLM_MAX_BATCH` | `8192` | `--max-num-batched-tokens` passed to Cohere vLLM |
-| `COHERE_VLLM_KV_CACHE_BYTES` | `402653184` | Explicit 384 MiB KV cache passed as `--kv-cache-memory`; remove the Compose flag to restore automatic sizing |
+| `COHERE_VLLM_KV_CACHE_BYTES` | `402653184` | Explicit 384 MiB KV cache passed as `--kv-cache-memory-bytes`; remove the Compose flag to restore automatic sizing |
 | `COHERE_VLLM_CUDAGRAPH_SIZE` | `8` | `max_cudagraph_capture_size` in Cohere vLLM's compilation config |
 | `COHERE_VLLM_DECODE_CUDAGRAPHS` | `[1,2,4,8]` | Decode CUDA graph request sizes in Cohere vLLM's compilation config |
 | `COHERE_VLLM_GPU_MEM` | `0.12` | Startup free-memory guard on DGX Spark (~15 GiB); the explicit KV cache value controls KV allocation |

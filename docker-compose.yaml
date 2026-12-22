@@ -193,7 +193,7 @@ services:
       - "${COHERE_VLLM_GPU_MEM:-0.12}"
       # Explicit KV bytes avoid the multi-GiB automatic allocation. Remove
       # this flag and its value to restore vLLM's automatic KV sizing.
-      - "--kv-cache-memory"
+      - "--kv-cache-memory-bytes"
       - "${COHERE_VLLM_KV_CACHE_BYTES:-402653184}"
       - "--kernel-config"
       - '{"ir_op_priority":{"rms_norm":["vllm_c","native"],"fused_add_rms_norm":["vllm_c","native"]}}'
