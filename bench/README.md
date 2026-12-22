@@ -214,6 +214,11 @@ preferred and whether the gap could be chance.
 python bench/blind_test.py --data bench/data bench/results/voxtral_new bench/results/cohere_native
 ```
 
+First result (2026-12-22, 40 passages of three French meetings): Cohere Transcribe 2 `verbatim` preferred 29
+times, Voxtral Mini 3B 6 times, 5 undecided, on the very recordings where the WER
+said 0.15-0.25 against 0.06-0.09. The references had been corrected from Voxtral
+drafts, and one held a passage in English that nobody said.
+
 The page contains the audio: keep it with the recordings. Compare runs made with
 the same `--language`; left out, each model guesses, and Voxtral's results move
 from run to run.

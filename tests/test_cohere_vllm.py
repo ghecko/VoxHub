@@ -106,7 +106,19 @@ def test_words_follow_the_text_however_the_server_cuts_them(cohere_vllm_module):
     # French spacing: the lone "?" belongs to the word before it
     _, words, _ = _words(cohere_vllm_module, _response(
         "c'est ça ?", [("c'", 0.0, 0.2), ("est", 0.2, 0.4), ("ça", 0.4, 0.8), ("?", 0.8, 0.88)]))
-    assert [(w["word"], w["start"], w["end"]) for w in words] == [("c'est", 0.0, 0.4), ("ça ?", 0.4, 0.88)]
+    assert [(w["word"], w["start"], w["end"]) for w in words] == [("c'est", 0.0, 0.4), ("ça ?", 0.4, 0.8)]
+
+
+def test_punctuation_that_stands_alone_is_not_a_missing_word(cohere_vllm_module):
+    # What vLLM returns for French: the "?" and the "-" are only in the text
+    _, words, _ = _words(cohere_vllm_module, _response(
+        "- C'est ça ? Oui !", [("C'est", 0.0, 0.4), ("ça", 0.4, 0.8), ("Oui", 1.2, 1.6)]))
+    assert [(w["word"], w["start"], w["end"]) for w in words] == [
+        ("- C'est", 0.0, 0.4), ("ça ?", 0.4, 0.8), ("Oui !", 1.2, 1.6)]
+
+
+def test_the_advice_names_the_right_profile(cohere_vllm_module):
+    assert cohere_vllm_module.CohereVLLMTranscriber._PROFILE_NAME == "cohere-vllm"
 
 
 @pytest.mark.parametrize("words", [
