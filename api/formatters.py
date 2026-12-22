@@ -86,6 +86,9 @@ def format_transcription(
         if meta.get("word_timing"):
             # VoxHub extension: what timed the words ("native", "ctc", "mixed")
             body["word_timing"] = meta["word_timing"]
+        if meta.get("speaker_tracks"):
+            # VoxHub extension: which side of a two-track recording each is on
+            body["speaker_tracks"] = meta["speaker_tracks"]
         if meta.get("untranscribed"):
             # VoxHub extension: stretches with speech but no text
             body["untranscribed"] = meta["untranscribed"]

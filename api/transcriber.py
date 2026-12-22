@@ -7,7 +7,7 @@ import logging
 import asyncio
 import numpy as np
 from typing import Dict, List, Optional, Any
-from core.audio import load_audio
+from core.audio import load_audio, load_two_tracks
 from core.registry import create_transcriber, list_supported_models, normalize_model_spec
 from core.vad import UnifiedVAD
 from core.segments import sanitize_segments, BoundaryRefiner
@@ -572,6 +572,7 @@ class TranscriptionService:
         align: Optional[bool] = None,
         transcript_mode: Optional[str] = None,
         word_timing: Optional[str] = None,
+        tracks: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Transcribe *audio_path* and return a result dict::
 
@@ -583,6 +584,7 @@ class TranscriptionService:
               "warnings": [...],
               "word_timing": "native" | "ctc" | "mixed",  # wordalign: what timed the words
               "untranscribed": [{start, end, reason}, ...],  # speech without text, when any
+              "speaker_tracks": {"SPEAKER_00": "mic" | "others", ...},  # two-track recordings
               "speaker_embeddings": {...}, # only when requested
               "speaker_embedding_model": {"id": ..., "dim": ...},
               "timings": {"queue": 0.0, "transcribe": 1.2, ..., "total": 1.6},  # seconds per stage
@@ -594,6 +596,10 @@ class TranscriptionService:
         language probe is skipped for backends that detect the language
         themselves. With ``diarize=True`` it is ignored (with a warning):
         attributing words to speakers needs real word times.
+
+        ``tracks="mic_others"`` says that a two-channel file holds the
+        microphone and what the computer played (see core.tracks): each is
+        diarized on its own. A file with one channel is treated as usual.
         """
         model_spec = normalize_model_spec(model_spec or self.config.model)
         vad_mode = str(vad_mode or (self.config.vad.value if hasattr(self.config.vad, "value") else self.config.vad))
@@ -625,6 +631,9 @@ class TranscriptionService:
             logger.info(f"[{request_id}] Loading audio: {audio_path}")
             t_stage = time.monotonic()
             audio = await asyncio.to_thread(load_audio, audio_path)
+            two_tracks = None
+            if tracks == "mic_others" and diarize and pipeline == "wordalign":
+                two_tracks = await asyncio.to_thread(load_two_tracks, audio_path)
             timings["load_audio"] = time.monotonic() - t_stage
             duration = len(audio) / 16000.0
             self._job_progress(job_id, self._PROG_LOADING[1])
@@ -700,6 +709,7 @@ class TranscriptionService:
                     request_id, job_id, speaker_hints, warnings, diagnostics,
                     align=not skip_align, timings=timings, fast=fast,
                     transcript_mode=transcript_mode, native_words=native_words,
+                    two_tracks=two_tracks,
                 )
             else:
                 if diarize and vad_mode == "silero":
@@ -726,7 +736,7 @@ class TranscriptionService:
                 result["transcript_mode"] = transcript_mode or getattr(
                     asr_model, "transcript_mode", "verbatim"
                 )
-            for key in ("word_timing", "untranscribed"):
+            for key in ("word_timing", "untranscribed", "speaker_tracks"):
                 if diagnostics.get(key):
                     result[key] = diagnostics[key]
             if diagnostics.get("turns"):
@@ -759,6 +769,8 @@ class TranscriptionService:
                 try:
                     from core.embeddings import extract_per_speaker_embeddings, embedding_model_info
                     logger.info(f"[{request_id}] Extracting per-speaker embeddings ({self.config.embedding_model})")
+                    # Two tracks: each voice from the channel it is on
+                    side = dict(zip(("mic", "others"), two_tracks or ()))
                     result["speaker_embeddings"] = await asyncio.to_thread(
                         extract_per_speaker_embeddings,
                         audio,
@@ -766,6 +778,7 @@ class TranscriptionService:
                         16000,
                         self.config.hf_token,
                         self.config.embedding_model,
+                        {label: side[track] for label, track in result.get("speaker_tracks", {}).items()},
                     )
                     result["speaker_embedding_model"] = embedding_model_info(self.config.embedding_model)
                 except Exception as e:
@@ -827,6 +840,48 @@ class TranscriptionService:
                 + ", ".join(f"{m['from']}→{m['into']} (d={m['distance']})" for m in out["merges"])
             )
         return out["turns"]
+
+    def _diarize_two_tracks(self, two_tracks, speaker_hints: Dict[str, Any], should_stop) -> Dict[str, Any]:
+        """Diarize the microphone, then what the computer played, and put the
+        two together (see core.tracks). Runs in a worker thread.
+
+        The microphone comes first: how many people it heard says how many of
+        ``num_speakers`` are left for the other end. It gets no count itself,
+        nobody told us how the total splits.
+        """
+        from core.speaker_merge import merge_speaker_clusters
+        from core.tracks import combine, echo_speakers, likeness, remote_count
+
+        engine = self.get_vad("pyannote")
+
+        def one(audio, count: Optional[int] = None) -> List[Dict]:
+            # A silent channel (nobody spoke on that side) is not worth a run
+            if not len(audio) or float(np.max(np.abs(audio))) < 1e-3:
+                return []
+            hints = {"num_speakers": count} if count else {}
+            turns = engine.detect(audio, diarize=True, should_stop=should_stop, **hints)
+            if self.config.speaker_merge_threshold > 0 and len({t["speaker"] for t in turns}) > 1:
+                try:
+                    turns = merge_speaker_clusters(
+                        audio, turns, self.config.speaker_merge_threshold, 16000, count, self.config.hf_token,
+                        self.config.embedding_model, self.config.speaker_same_voice_threshold,
+                    )["turns"]
+                except Exception as e:  # noqa: BLE001 - as for the other recordings, keep the raw turns
+                    logger.warning(f"Speaker cluster merge skipped: {e}")
+            return turns
+
+        mic, others = two_tracks
+        mic_turns = one(mic)
+        total = speaker_hints.get("num_speakers")
+        local = len({t["speaker"] for t in mic_turns})
+        other_turns = one(others, remote_count(total, local))
+        echoes = echo_speakers(mic_turns, other_turns, lambda turns: likeness(mic, others, turns))
+        if total and echoes:
+            # Some of the voices counted as local were the loudspeakers
+            count = remote_count(total, local - len(echoes))
+            if count != remote_count(total, local):
+                other_turns = one(others, count)
+        return combine(mic_turns, other_turns, echoes)
 
     async def _run_legacy(
         self, audio, model_spec: str, language: Optional[str], prompt: Optional[str],
@@ -999,6 +1054,7 @@ class TranscriptionService:
         transcript_mode: Optional[str] = None,
         native_words: bool = False,
         background: Optional[Dict[str, Any]] = None,
+        two_tracks: Optional[tuple] = None,
     ) -> List[Dict]:
         """Run pipeline B. ``diagnostics``, when given, receives the raw pyannote
         ``turns`` so the caller can expose them (bench DER, offline tuning of
@@ -1061,12 +1117,16 @@ class TranscriptionService:
         diar_extras: Dict[str, Any] = {}
         if diarize:
             stop = threading.Event()
-            diar_task = asyncio.ensure_future(
-                asyncio.to_thread(
+            if two_tracks is not None:
+                detection = asyncio.to_thread(
+                    self._diarize_two_tracks, two_tracks, speaker_hints, stop.is_set
+                )
+            else:
+                detection = asyncio.to_thread(
                     self.get_vad("pyannote").detect,
                     audio, diarize=True, should_stop=stop.is_set, extras=diar_extras, **speaker_hints,
                 )
-            )
+            diar_task = asyncio.ensure_future(detection)
             if background is not None:
                 background.update(diarization=diar_task, stop=stop)
 
@@ -1240,10 +1300,19 @@ class TranscriptionService:
                 logger.exception(f"[{request_id}] Diarization failed: {e}")
                 warnings.append(f"diarization failed, single speaker assumed: {e}")
                 turns = []
+            if isinstance(turns, dict):  # two tracks, already merged within each
+                if diagnostics is not None:
+                    diagnostics["speaker_tracks"] = turns["tracks"]
+                logger.info(
+                    f"[{request_id}] Two tracks: {turns['tracks']}, {turns['echoes']} echo(es) of the "
+                    "other end dropped from the microphone"
+                )
+                turns = turns["turns"]
             logger.info(f"[{request_id}] Diarization: {len(turns)} turns, "
                         f"{len({t.get('speaker') for t in turns})} speakers")
             merged: Dict[str, Any] = {}
-            turns = await self._merge_clusters(audio, turns, speaker_hints, request_id, merged)
+            if two_tracks is None:
+                turns = await self._merge_clusters(audio, turns, speaker_hints, request_id, merged)
             into = {m["from"]: m["into"] for m in merged.get("merges") or []}
             exclusive = [
                 {**t, "speaker": into.get(t["speaker"], t["speaker"])}
@@ -1358,6 +1427,7 @@ class TranscriptionService:
         align: Optional[bool] = None,
         transcript_mode: Optional[str] = None,
         word_timing: Optional[str] = None,
+        tracks: Optional[str] = None,
     ):
         try:
             # If cancelled while still pending, skip entirely
@@ -1383,6 +1453,7 @@ class TranscriptionService:
                 align=align,
                 transcript_mode=transcript_mode,
                 word_timing=word_timing,
+                tracks=tracks,
             )
         except CancelledError:
             logger.info(f"[{request_id}] Job {job_id} cancelled")
