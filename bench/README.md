@@ -203,6 +203,21 @@ python bench/compare.py --data bench/data bench/results/voxtral_new bench/result
 The choice between two models should rest on `wer_nd`, and on references that
 come from neither of them.
 
+### Blind listening
+
+When the references themselves are in doubt, listen: `bench/blind_test.py` cuts
+the passages where two runs disagree and writes one HTML page that plays each
+with both versions, in random order, and says at the end which run was
+preferred and whether the gap could be chance.
+
+```bash
+python bench/blind_test.py --data bench/data bench/results/voxtral_new bench/results/cohere_native
+```
+
+The page contains the audio: keep it with the recordings. Compare runs made with
+the same `--language`; left out, each model guesses, and Voxtral's results move
+from run to run.
+
 ## 4. Benchmarking another backend (VibeVoice-ASR, ...)
 
 A joint STT + diarization model is just another `models.yaml` entry to this

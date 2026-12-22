@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 # The model times words on an 80 ms grid: neighbours may overlap by a step.
 _TIME_TOLERANCE = 0.25
+# Server errors in a row, on requests that pass without word times, before
+# word times are no longer asked for.
+_MAX_TIMING_ERRORS = 2
 
 
 def _field(obj, name):
@@ -129,6 +132,7 @@ class CohereVLLMTranscriber(VoxtralVLLMTranscriber):
         self.supports_context_carry = False
         self.guard_tail_loops = False
         self.supports_word_timestamps = True
+        self._timing_errors = 0
 
     def _request(self, audio, language, transcript_mode) -> Tuple[dict, float]:
         """Arguments of the transcription call and its timeout."""
@@ -197,16 +201,23 @@ class CohereVLLMTranscriber(VoxtralVLLMTranscriber):
 
         try:
             # A timeout comes back as "" (nothing to align either)
-            return self._post_with_retries(kwargs, timeout=timeout, extract=extract) or ("", [])
+            result = self._post_with_retries(kwargs, timeout=timeout, extract=extract) or ("", [])
+            self._timing_errors = 0
+            return result
         except Exception as e:
-            if getattr(e, "status_code", None) not in (400, 404, 422, 501):
-                raise
+            # The retries wrap a server error in their own exception
+            status = getattr(e, "status_code", None) or getattr(e.__cause__, "status_code", None)
+            if status not in (400, 404, 422) and not (status or 0) >= 500:
+                raise  # unreachable, wrong key...: plain text would fail as well
             # A server that refuses the option (another image, an older
-            # model) still transcribes: ask for plain text, now and later.
+            # model) or breaks on it still transcribes: ask for plain text,
+            # now, and from now on if that is what it always does.
             text = self.transcribe_segment(audio, language, context, transcript_mode)
+            self._timing_errors += 1
+            if status < 500 or self._timing_errors >= _MAX_TIMING_ERRORS:
+                self.supports_word_timestamps = False
             logger.warning(
-                "The server at %s refuses word timestamps (%s): the CTC aligner is used from now on",
-                self.base_url, e,
+                "The server at %s answers %s to word timestamps (%s): the CTC aligner takes over%s",
+                self.base_url, status, e, "" if self.supports_word_timestamps else " from now on",
             )
-            self.supports_word_timestamps = False
             return text, None
