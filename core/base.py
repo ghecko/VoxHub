@@ -20,6 +20,14 @@ class BaseTranscriber(ABC):
         self.supports_context_bias = False
         # True for backends with a verbatim/clean transcript-style control.
         self.supports_transcript_mode = False
+        # True for backends that time every word themselves. They implement
+        # ``transcribe_segment_words`` and the wordalign pipeline then only
+        # needs the CTC aligner for the chunks they could not time.
+        self.supports_word_timestamps = False
+        # True for backends whose output may end in a repetition loop that the
+        # orchestrator must cut (core.repetition). Off by default: repeated
+        # words are legitimate output for the others.
+        self.guard_tail_loops = False
         # True for HTTP-client backends (vLLM): chunks may be transcribed concurrently.
         self.is_remote = False
 

@@ -229,6 +229,10 @@ def main() -> int:
                 effective_mode = hyp.get("transcript_mode") or transcript_mode
                 if effective_mode:
                     row["transcript_mode"] = effective_mode
+                if hyp.get("word_timing"):
+                    row["word_timing"] = hyp["word_timing"]
+                if hyp.get("untranscribed"):
+                    row["lost_s"] = round(sum(x["end"] - x["start"] for x in hyp["untranscribed"]), 1)
                 row.update(score(hyp, ref_segments, diar_ref, text_ref, args.collar))
                 dur = hyp.get("duration")
                 if elapsed and dur:
@@ -245,7 +249,7 @@ def main() -> int:
     with open(os.path.join(args.out, "results.json"), "w", encoding="utf-8") as f:
         json.dump(rows, f, ensure_ascii=False, indent=1)
 
-    cols = ["file", "pipeline", "model", "transcript_mode", "wer", "cpwer", "der", "der_miss", "der_fa", "der_conf", "der_turns", "merges", "n_speakers", "n_segments", "vad_s", "asr_s", "align_s", "rtf", "elapsed_s"]
+    cols = ["file", "pipeline", "model", "transcript_mode", "word_timing", "wer", "cpwer", "der", "der_miss", "der_fa", "der_conf", "der_turns", "merges", "n_speakers", "n_segments", "lost_s", "vad_s", "asr_s", "align_s", "rtf", "elapsed_s"]
     present = [c for c in cols if any(c in r for r in rows)]
     widths = {c: max(len(c), *(len(str(r.get(c, ""))) for r in rows)) for c in present}
     print()

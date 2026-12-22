@@ -144,6 +144,24 @@ class ServerConfig(BaseSettings):
     # wordalign: regrouping of labelled words into display segments
     segment_max_pause: float = Field(default=1.0, description="Silence (s) that starts a new segment")
     segment_max_duration: float = Field(default=30.0, description="Hard ceiling on a display segment (s)")
+    native_word_times: bool = Field(
+        default=True,
+        description="Use the word times of ASR backends that give them (Cohere Transcribe 2 on vLLM) instead of "
+        "the CTC aligner, which is then only loaded for a chunk they could not time. No effect on the "
+        "other backends. Per request: word_timing=native|ctc",
+    )
+    max_failed_fraction: float = Field(
+        default=0.2, ge=0.0, le=1.0,
+        description="wordalign: when chunks fail in the ASR backend, keep the rest of the transcript as long as "
+        "they hold at most this share of the speech (the holes are reported in `untranscribed`); beyond it "
+        "the request fails. 0 = any failed chunk fails the request",
+    )
+    exclusive_turns: bool = Field(
+        default=False,
+        description="wordalign: label the words with pyannote's exclusive diarization (one speaker at a time) "
+        "instead of the regular turns. Both are returned by verbose_json, so bench/reassign.py --turns "
+        "compares them without a GPU",
+    )
     word_speaker_max_gap: float = Field(
         default=1.0,
         description="A word with no overlapping speaker turn takes the nearest turn if within this many seconds",
@@ -175,7 +193,13 @@ class ServerConfig(BaseSettings):
         "Calibrated on HiDock meetings (bench/README.md): clusters of one voice sit at 0.10-0.13 "
         "(0.28 on a degraded phone recording), clean clusters of different people at 0.35-0.48, so "
         "0.25 catches the usual split with margin; 0.3 also catches the degraded case but sits 0.05 "
-        "from a different-voice pair. num_speakers / min_speakers are a floor the merge never crosses",
+        "from a different-voice pair. num_speakers / min_speakers are a floor the merge only crosses "
+        "below speaker_same_voice_threshold",
+    )
+    speaker_same_voice_threshold: float = Field(
+        default=0.20,
+        description="Clusters closer than this are one voice even when num_speakers / min_speakers asks for more: "
+        "given an exact count, pyannote cuts a voice in two to reach it. 0 = the count always wins",
     )
     speaker_distances: bool = Field(
         default=True,

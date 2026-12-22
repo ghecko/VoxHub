@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import os
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from core.align import split_words
 from core.transcribe_cohere import _validate_transcript_mode
 from core.transcribe_voxtral_vllm import (
     VoxtralVLLMTranscriber,
@@ -16,6 +19,56 @@ from core.transcribe_voxtral_vllm import (
     _TOKENS_PER_SECOND_BUDGET,
     _ndarray_to_wav_bytes,
 )
+
+logger = logging.getLogger(__name__)
+
+# The model times words on an 80 ms grid: neighbours may overlap by a step.
+_TIME_TOLERANCE = 0.25
+
+
+def _field(obj, name):
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def parse_words(resp, text: str, duration: float) -> Optional[List[Dict]]:
+    """Word times of a ``verbose_json`` response, or None when unusable.
+
+    vLLM returns ``words`` at the top level (``segments`` is empty), each with
+    ``word``, ``start`` and ``end`` in seconds. They replace the forced aligner,
+    so they are only trusted when they are complete: they spell the same text,
+    stay inside the audio and never go back in time (which is also what times
+    counted from the start of each internal 35 s window would look like).
+    ``None`` sends the chunk to the CTC aligner instead.
+    """
+    timed: List[Tuple[str, float, float]] = []
+    previous = 0.0
+    for item in _field(resp, "words") or []:
+        letters = "".join(str(_field(item, "word") or "").split())
+        if not letters:
+            continue
+        try:
+            start, end = float(_field(item, "start")), float(_field(item, "end"))
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(start) and math.isfinite(end)):
+            return None
+        if start < previous - _TIME_TOLERANCE or end < start or end > duration + _TIME_TOLERANCE:
+            return None
+        start = min(max(start, previous), duration)
+        timed.append((letters, start, max(start, min(end, duration))))
+        previous = start
+    if not timed or "".join(w for w, _, _ in timed) != "".join(text.split()):
+        return None
+
+    # The words of the text as VoxHub splits them ("ça ?" is one word), each
+    # taking its times from the letters it is made of.
+    letter_times = [(s, e) for w, s, e in timed for _ in w]
+    words, at = [], 0
+    for token in split_words(text):
+        size = len("".join(token.split()))
+        words.append({"word": token, "start": letter_times[at][0], "end": letter_times[at + size - 1][1]})
+        at += size
+    return words
 
 
 class CohereVLLMTranscriber(VoxtralVLLMTranscriber):
@@ -58,17 +111,11 @@ class CohereVLLMTranscriber(VoxtralVLLMTranscriber):
         self.transcript_mode = _validate_transcript_mode(transcript_mode)
         self.supports_transcript_mode = True
         self.supports_context_carry = False
+        self.guard_tail_loops = False
+        self.supports_word_timestamps = True
 
-    def transcribe_segment(
-        self,
-        audio: np.ndarray,
-        language: Optional[str] = None,
-        context: Optional[str] = None,
-        transcript_mode: Optional[str] = None,
-    ) -> str:
-        if self._client is None:
-            self.load()
-
+    def _request(self, audio, language, transcript_mode) -> Tuple[dict, float]:
+        """Arguments of the transcription call and its timeout."""
         mode = _validate_transcript_mode(transcript_mode or self.transcript_mode)
         duration_s = len(audio) / self.sample_rate
         max_tokens = max(_MIN_MAX_TOKENS, int(duration_s * _TOKENS_PER_SECOND_BUDGET))
@@ -87,5 +134,62 @@ class CohereVLLMTranscriber(VoxtralVLLMTranscriber):
         target_language = language or self.language
         if target_language and target_language.lower() != "auto":
             kwargs["language"] = target_language
+        return kwargs, segment_timeout
 
-        return self._post_with_retries(kwargs, timeout=segment_timeout).strip()
+    def transcribe_segment(
+        self,
+        audio: np.ndarray,
+        language: Optional[str] = None,
+        context: Optional[str] = None,
+        transcript_mode: Optional[str] = None,
+    ) -> str:
+        if self._client is None:
+            self.load()
+        kwargs, timeout = self._request(audio, language, transcript_mode)
+        return self._post_with_retries(kwargs, timeout=timeout).strip()
+
+    def transcribe_segment_words(
+        self,
+        audio: np.ndarray,
+        language: Optional[str] = None,
+        context: Optional[str] = None,
+        transcript_mode: Optional[str] = None,
+    ) -> Tuple[str, Optional[List[Dict]]]:
+        """``(text, words)``: the transcript and the model's own word times.
+
+        ``words`` is ``[{word, start, end}]`` in seconds from the start of
+        *audio*, or None when the server gave none that can be trusted (see
+        :func:`parse_words`): the text is still good, it just needs aligning.
+        """
+        if self._client is None:
+            self.load()
+        kwargs, timeout = self._request(audio, language, transcript_mode)
+        kwargs["response_format"] = "verbose_json"
+        kwargs["timestamp_granularities"] = ["word"]
+        duration = len(audio) / self.sample_rate
+
+        def extract(resp):
+            text = self._extract_text(resp).strip()
+            words = parse_words(resp, text, duration) if text else []
+            if words is None:
+                logger.info(
+                    "Cohere gave no usable word times for a %.1fs chunk (%d words returned); "
+                    "the CTC aligner takes over", duration, len(_field(resp, "words") or []),
+                )
+            return text, words
+
+        try:
+            # A timeout comes back as "" (nothing to align either)
+            return self._post_with_retries(kwargs, timeout=timeout, extract=extract) or ("", [])
+        except Exception as e:
+            if getattr(e, "status_code", None) not in (400, 404, 422, 501):
+                raise
+            # A server that refuses the option (another image, an older
+            # model) still transcribes: ask for plain text, now and later.
+            text = self.transcribe_segment(audio, language, context, transcript_mode)
+            logger.warning(
+                "The server at %s refuses word timestamps (%s): the CTC aligner is used from now on",
+                self.base_url, e,
+            )
+            self.supports_word_timestamps = False
+            return text, None

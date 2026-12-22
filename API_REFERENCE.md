@@ -40,6 +40,7 @@ Transcribe an audio file. OpenAI-compatible — any client that works with the O
 | `prompt` | string | no | `null` | Optional text to guide the model's style or vocabulary. Works like OpenAI's `prompt` parameter. |
 | `context_bias` | string (repeatable) | no | `null` | Terms to bias recognition towards, one form field per term (Mistral's format). Accepted for forward compatibility: no current backend supports it, so it is ignored and a `context_bias ignored` warning is added to the result. |
 | `transcript_mode` | string | no | Backend default (`verbatim` for Cohere) | `verbatim` keeps fillers and repetitions; `clean` removes them. Supported by `cohere:transcribe-2.0` and `cohere:transcribe-2.0-vllm`; optional for every other backend, which accepts and ignores it with a warning. |
+| `word_timing` | string | no | `native` when the backend can (`VOXHUB_NATIVE_WORD_TIMES`) | What times the words (`wordalign`): `native` = the ASR model itself (`cohere:transcribe-2.0-vllm`), `ctc` = the forced aligner. Every other backend uses the aligner. |
 | `response_format` | string | no | `json` | Output format. One of: `json`, `verbose_json`, `text`, `srt`, `vtt`, `vtt_json`. See [Response Formats](#response-formats). |
 | `temperature` | float | no | `0.0` | Sampling temperature (0.0–1.0). Higher values produce more varied output. |
 | `timestamp_granularities[]` | string[] | no | `["segment"]` | Timestamp detail level. Values: `segment`, `word`. With `word`, `verbose_json` carries a `words` array per segment (and a flat top-level `words`). Word timestamps are produced by the `wordalign` pipeline only. |
@@ -116,6 +117,12 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
 ```
 
 > **Note:** `speaker`, `confidence`, `words`, `pipeline`, `transcript_mode` and `warnings` are VoxHub extensions not present in the OpenAI API. `transcript_mode` is present for backends that support it (currently Cohere). `language` is the code detected by the language probe (or the one you passed), `duration` is the real audio duration. `confidence` (0-1) is the mean CTC alignment score of the segment's words and is only present on the `wordalign` pipeline; `words` only when `timestamp_granularities[]=word` was requested. `avg_logprob`, `compression_ratio` and `no_speech_prob` are kept for OpenAI compatibility and return `0.0`.
+>
+> `word_timing` says what timed the words: `native`, `ctc`, or `mixed` when the aligner took over some chunks. Words timed by the ASR model carry no `score`, and a segment made of them no `confidence`: both measure the CTC alignment.
+>
+> `untranscribed` lists the stretches where speech was heard and no text came out, as `{start, end, reason}` with `reason` = `error` (the ASR backend failed on that chunk) or `no_text`. Each one is also a line in `warnings`. A request only fails when more than `VOXHUB_MAX_FAILED_FRACTION` of the speech is in failed chunks.
+>
+> `diarization_exclusive` is `diarization` with one speaker at a time (pyannote.audio 4).
 
 > `timings` (VoxHub extension) gives the seconds spent in each stage of the request: `queue` (waiting for a free slot while another transcription runs), `load_audio`, `model`, `language`, `aligner_load`, `vad`, `transcribe`, `diarize` (what was left to wait for once the chunks were transcribed), `align`, `embeddings` and `total`. Stages that did not run are absent. Two more values split `vad` (wordalign pipeline): `vad_wait`, the time before a worker thread picked the VAD up, and `vad_cpu`, the CPU time that thread spent on it. Silero takes about 10 ms of CPU per second of audio; a `vad` well above `vad_wait + vad_cpu` means the thread was kept waiting instead of computing.
 
@@ -180,6 +187,8 @@ Returns both the VTT string and the raw segment data:
 
 ### `POST /v1/audio/translations`
 
+Requires the API key when `VOXHUB_API_KEY` is set.
+
 OpenAI-compatible translation endpoint. Currently routes to the transcription pipeline (most backends focus on transcription rather than translation).
 
 Takes the same `file`, `model`, and `response_format` parameters as `/v1/audio/transcriptions`.
@@ -204,6 +213,7 @@ Same as `/v1/audio/transcriptions`, except `temperature` and `timestamp_granular
 | `prompt` | string | no | `null` | Style/vocabulary hint |
 | `context_bias` | string (repeatable) | no | `null` | Terms to bias recognition towards (see above) |
 | `transcript_mode` | string | no | Backend default | `verbatim` or `clean` (Cohere only; ignored with a warning elsewhere) |
+| `word_timing` | string | no | `native` when the backend can (`VOXHUB_NATIVE_WORD_TIMES`) | What times the words (`wordalign`): `native` = the ASR model itself (`cohere:transcribe-2.0-vllm`), `ctc` = the forced aligner. Every other backend uses the aligner. |
 | `response_format` | string | no | `json` | Output format for the eventual result |
 | `diarize` | bool | no | Server default | Enable/disable diarization |
 | `vad_mode` | string | no | Server default | VAD strategy (legacy pipeline): `silero`, `pyannote`, `hybrid`, `none` |
@@ -429,6 +439,8 @@ List models currently loaded in memory (VRAM).
 
 ### `POST /models/load`
 
+Requires the API key when `VOXHUB_API_KEY` is set.
+
 Pre-load a model into memory so the first transcription request doesn't incur the loading delay.
 
 **Content-Type:** `multipart/form-data`
@@ -446,6 +458,8 @@ Pre-load a model into memory so the first transcription request doesn't incur th
 ---
 
 ### `POST /models/unload`
+
+Requires the API key when `VOXHUB_API_KEY` is set.
 
 Unload a model from memory to free VRAM.
 
@@ -466,6 +480,8 @@ Returns `404` if the model is not currently loaded.
 ---
 
 ### `POST /models/free`
+
+Requires the API key when `VOXHUB_API_KEY` is set.
 
 Release the auxiliary models (pyannote VAD/diarization, forced aligner, language detector, boundary refiner, speaker-embedding model) and empty the CUDA cache. They reload lazily on the next request. Useful on unified-memory machines (DGX Spark) before loading a large LLM.
 

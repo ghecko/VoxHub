@@ -533,6 +533,8 @@ class UnifiedVAD:
                     num_speakers=kwargs.get("num_speakers"),
                     min_speakers=kwargs.get("min_speakers"),
                     max_speakers=kwargs.get("max_speakers"),
+                    should_stop=kwargs.get("should_stop"),
+                    extras=kwargs.get("extras"),
                 )
             else:
                 result = self.vad_model.diarize(

@@ -117,8 +117,45 @@ different-voice pair merges up to 0.35. The 0.25 default sits in the middle
 of that gap. Only then set
 `VOXHUB_SPEAKER_MERGE_THRESHOLD` in `.env` (it is read through
 `docker-compose.yaml`; a variable exported in the shell is not passed to the
-container). `num_speakers` / `min_speakers` are a floor the merge never
-crosses, so an exact hint disables it for that file.
+container). `num_speakers` / `min_speakers` are a floor for that merge, except
+for clusters closer than `VOXHUB_SPEAKER_SAME_VOICE_THRESHOLD` (0.20): told
+"4 people", pyannote makes 4 clusters even if that means cutting one voice in
+two. On the Teams call of the set (exact hint 4, two clusters of one voice at
+0.16) the floor alone kept cpWER at 0.681; crossing it gives 0.458.
+`bench/reassign.py --merge-threshold 0.25 --same-voice-threshold 0.2` replays it.
+
+### Regular or exclusive turns
+
+pyannote.audio 4 also returns an *exclusive* diarization (one speaker at a
+time), made to be matched with words. `verbose_json` carries both
+(`diarization`, `diarization_exclusive`), so one run is enough to compare:
+
+```bash
+for t in regular exclusive; do
+  python bench/reassign.py bench/results/last --out bench/results/turns_$t --turns $t
+  python bench/run_bench.py --data bench/data --rescore bench/results/turns_$t --out bench/results/turns_$t \
+    --pipeline wordalign --model cohere:transcribe-2.0-vllm
+done
+```
+
+If `cpwer` is lower with `exclusive`, set `VOXHUB_EXCLUSIVE_TURNS=true`. It is
+off by default because it has not been measured yet.
+
+### Native word times or the CTC aligner
+
+Cohere Transcribe 2 times its own words (80 ms steps through vLLM). The
+`word_timing` form field picks the clock, the text is the same:
+
+```bash
+for w in native ctc; do
+  python bench/run_bench.py --data bench/data --pipeline wordalign --model cohere:transcribe-2.0-vllm \
+    --speakers-from-ref --extra word_timing=$w --out bench/results/cohere_$w
+done
+```
+
+Compare `cpwer`, `der` and `align_s`. The `word_timing` column says what was
+really used: `mixed` or `ctc` in the `native` run means the server's times
+were refused for some chunks (see the API log).
 
 ## 3. Reading the table
 

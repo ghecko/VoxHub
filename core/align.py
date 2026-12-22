@@ -566,7 +566,10 @@ def words_to_segments(
     two words exceeds ``max_pause``, when the running segment exceeds
     ``soft_duration`` and the previous word ends a sentence, or
     unconditionally past ``max_duration``. Each segment carries its words
-    and a ``confidence`` (mean alignment score of its aligned words).
+    and a ``confidence`` (mean alignment score of its aligned words). Words
+    timed by the ASR model itself have no ``score``: they keep none, and a
+    segment made only of them has no ``confidence`` (0 would read as "badly
+    aligned").
     """
     segments: List[Dict] = []
     cur: Optional[Dict] = None
@@ -576,7 +579,8 @@ def words_to_segments(
         if cur and cur["words"]:
             scores = [w["score"] for w in cur["words"] if w.get("score")]
             cur["text"] = " ".join(w["word"] for w in cur["words"])
-            cur["confidence"] = round(float(np.mean(scores)), 3) if scores else 0.0
+            if any("score" in w for w in cur["words"]):
+                cur["confidence"] = round(float(np.mean(scores)), 3) if scores else 0.0
             cur["id"] = len(segments)
             segments.append(cur)
         cur = None
@@ -596,9 +600,9 @@ def words_to_segments(
         if cur is None:
             cur = {"start": w["start"], "end": w["end"], "speaker": w["speaker"], "words": []}
         cur["end"] = max(cur["end"], w["end"])
-        cur["words"].append({
-            "word": w["word"], "start": w["start"], "end": w["end"],
-            "score": w.get("score", 0.0), "speaker": w["speaker"],
-        })
+        item = {"word": w["word"], "start": w["start"], "end": w["end"], "speaker": w["speaker"]}
+        if w.get("score") is not None:
+            item["score"] = w["score"]
+        cur["words"].append(item)
     flush()
     return segments

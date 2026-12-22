@@ -94,6 +94,7 @@ async def transcribe_audio(
     context_bias: Annotated[Optional[List[str]], Form()] = None,
     align: Annotated[Optional[bool], Form()] = None,
     transcript_mode: Annotated[Optional[Literal["verbatim", "clean"]], Form()] = None,
+    word_timing: Annotated[Optional[Literal["native", "ctc"]], Form()] = None,
 ):
     """
     OpenAI-compatible transcription endpoint.
@@ -107,6 +108,8 @@ async def transcribe_audio(
     support biasing; with any other backend it is ignored with a warning.
     ``transcript_mode`` (``verbatim`` | ``clean``) selects Cohere Transcribe's
     output style and is likewise optional and ignored with a warning elsewhere.
+    ``word_timing`` (``native`` | ``ctc``) picks what times the words of a
+    backend that can do it itself; the others always use the CTC aligner.
     ``align=false`` is the fast path for dictation (diarization off): forced
     alignment and the informational language probe are skipped, timestamps
     are approximate. ``verbose_json`` carries per-stage ``timings`` (seconds).
@@ -140,6 +143,7 @@ async def transcribe_audio(
             context_bias=context_bias,
             align=align,
             transcript_mode=transcript_mode,
+            word_timing=word_timing,
         )
 
         # 3. Format result
@@ -214,6 +218,7 @@ async def create_transcription_job(
     context_bias: Annotated[Optional[List[str]], Form()] = None,
     align: Annotated[Optional[bool], Form()] = None,
     transcript_mode: Annotated[Optional[Literal["verbatim", "clean"]], Form()] = None,
+    word_timing: Annotated[Optional[Literal["native", "ctc"]], Form()] = None,
 ):
     request_id = getattr(request.state, "request_id", "unknown")
     job_id = str(uuid.uuid4())
@@ -248,6 +253,7 @@ async def create_transcription_job(
         context_bias=context_bias,
         align=align,
         transcript_mode=transcript_mode,
+        word_timing=word_timing,
     )
 
     return {

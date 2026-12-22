@@ -73,3 +73,65 @@ def test_invalid_mode_is_rejected_before_http(cohere_vllm_module):
             np.zeros(16000, dtype=np.float32), transcript_mode="polished"
         )
     assert calls == []
+
+
+# ── word times ──
+
+def _response(text, words):
+    return {"text": text, "segments": [], "language": "fr", "words": [
+        {"word": w, "start": s, "end": e} for w, s, e in words
+    ]}
+
+
+def _words(module, response, seconds=10.0):
+    transcriber = module.CohereVLLMTranscriber()
+    transcriber._client = object()
+    sent = []
+    transcriber._post_with_retries = lambda kwargs, timeout, extract: sent.append(kwargs) or extract(response)
+    text, words = transcriber.transcribe_segment_words(np.zeros(int(16000 * seconds), dtype=np.float32), "fr")
+    return text, words, sent[0]
+
+
+def test_word_times_are_requested_and_read(cohere_vllm_module):
+    text, words, sent = _words(cohere_vllm_module, _response(
+        "La B300 arrive.", [("La", 0.4, 0.56), ("B300", 0.56, 1.44), ("arrive.", 1.44, 1.92)]))
+    assert sent["response_format"] == "verbose_json"
+    assert sent["timestamp_granularities"] == ["word"]
+    assert sent["extra_body"]["transcript_mode"] == "verbatim"
+    assert text == "La B300 arrive."
+    assert words[1] == {"word": "B300", "start": 0.56, "end": 1.44}
+
+
+def test_words_follow_the_text_however_the_server_cuts_them(cohere_vllm_module):
+    # French spacing: the lone "?" belongs to the word before it
+    _, words, _ = _words(cohere_vllm_module, _response(
+        "c'est ça ?", [("c'", 0.0, 0.2), ("est", 0.2, 0.4), ("ça", 0.4, 0.8), ("?", 0.8, 0.88)]))
+    assert [(w["word"], w["start"], w["end"]) for w in words] == [("c'est", 0.0, 0.4), ("ça ?", 0.4, 0.88)]
+
+
+@pytest.mark.parametrize("words", [
+    [],                                                       # language without word times
+    [("bon", 0.0, 0.4)],                                      # a word is missing
+    [("bon", 5.0, 5.4), ("jour", 0.2, 0.4)],                  # clock restarted (35 s windows)
+    [("bon", 0.0, 0.4), ("jour", 40.0, 41.0)],                # outside the audio
+    [("bon", None, None), ("jour", 0.4, 0.8)],
+])
+def test_word_times_that_cannot_be_trusted_go_to_the_aligner(cohere_vllm_module, words):
+    text, parsed, _ = _words(cohere_vllm_module, _response("bon jour", words))
+    assert text == "bon jour" and parsed is None
+
+
+def test_a_server_that_refuses_word_times_still_transcribes(cohere_vllm_module):
+    transcriber, _ = _transcriber(cohere_vllm_module)
+
+    class BadRequest(Exception):
+        status_code = 400
+
+    def post(kwargs, timeout, extract=None):
+        if kwargs["response_format"] == "verbose_json":
+            raise BadRequest("verbose_json is not supported")
+        return "bonjour"
+
+    transcriber._post_with_retries = post
+    assert transcriber.transcribe_segment_words(np.zeros(16000, dtype=np.float32)) == ("bonjour", None)
+    assert transcriber.supports_word_timestamps is False
