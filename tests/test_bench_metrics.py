@@ -67,3 +67,40 @@ def test_der_collar_ignores_boundaries():
     hyp = [{"start": 0.2, "end": 9.8, "speaker": "X"}]  # 0.2 s off at each end
     assert der(ref, hyp, collar=0.0)["der"] > 0.03
     assert der(ref, hyp, collar=0.25)["der"] == 0.0
+
+
+def test_disfluencies_are_taken_out_of_both_sides():
+    from metrics import without_disfluencies, wer
+
+    said = "Euh, je je pense, on a, on a fini. Hum. Fini, fini !"
+    assert without_disfluencies(said) == "je pense on a fini"
+    assert without_disfluencies("on a fini et on a mangé") == "on a fini et on a mangé"
+    ref = "Je pense, on a fini."
+    assert wer(ref, said)["wer"] > 1
+    assert wer(without_disfluencies(ref), without_disfluencies(said))["wer"] == 0
+
+
+def test_compare_reads_saved_runs(tmp_path, capsys, monkeypatch):
+    import json
+
+    import compare
+
+    data, run = tmp_path / "data", tmp_path / "verbatim"
+    data.mkdir()
+    run.mkdir()
+    ref = [{"start": 0, "end": 2, "speaker": "Ann", "text": "Je pense que oui."},
+           {"start": 2, "end": 4, "speaker": "Bob", "text": "D'accord."}]
+    (data / "m.ref.json").write_text(json.dumps(ref), encoding="utf-8")
+    words = [{"word": w, "start": i * 0.4, "end": i * 0.4 + 0.3}
+             for i, w in enumerate("Euh je je pense que oui. D'accord.".split())]
+    turns = [{"start": 0, "end": 2.35, "speaker": "A"}, {"start": 2.35, "end": 4, "speaker": "B"}]
+    hyp = {"text": " ".join(w["word"] for w in words), "words": words, "diarization_exclusive": turns,
+           "segments": [{"start": 0, "end": 3, "speaker": "A", "text": " ".join(w["word"] for w in words)}]}
+    (run / "m.wordalign.x.json").write_text(json.dumps(hyp), encoding="utf-8")
+    (run / "results.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["compare.py", "--data", str(data), str(run), "--show", "3"])
+    assert compare.main() == 0
+    header, _, line = capsys.readouterr().out.splitlines()[:3]
+    row = dict(zip(header.split(), line.split()))
+    assert (row["I"], row["wer_nd"], row["cpwer_nd_ex"]) == ("2", "0.000", "0.000")
+    assert float(row["cpwer_nd"]) > 0

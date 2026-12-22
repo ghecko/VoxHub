@@ -187,6 +187,22 @@ were refused for some chunks (see the API log).
   on the in-process transformers backend it is roughly unchanged (the
   aligner adds a little, the shorter segment list removes a little).
 
+### Verbatim models and tidied references
+
+A model that writes what was said ("euh", "je je") loses WER against a
+reference that was tidied, or corrected from the draft of a model that tidies.
+`bench/compare.py` puts saved runs side by side, without a GPU, with the WER
+split into substitutions, deletions and insertions, and `wer_nd` / `cpwer_nd`,
+where hesitations and immediate repetitions are out of both sides:
+
+```bash
+python bench/compare.py --data bench/data bench/results/voxtral_new bench/results/cohere_native --show 12
+```
+
+`cpwer_nd_ex` is the same transcript labelled with pyannote's exclusive turns.
+The choice between two models should rest on `wer_nd`, and on references that
+come from neither of them.
+
 ## 4. Benchmarking another backend (VibeVoice-ASR, ...)
 
 A joint STT + diarization model is just another `models.yaml` entry to this
