@@ -54,6 +54,7 @@ AUDIO_EXT = (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".hda", ".webm")
 
 
 def _post(api: str, api_key: Optional[str], audio_path: str, form: Dict[str, str]) -> Dict:
+    import urllib.error
     import urllib.request
     import uuid
 
@@ -71,8 +72,17 @@ def _post(api: str, api_key: Optional[str], audio_path: str, form: Dict[str, str
     req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
-    with urllib.request.urlopen(req, timeout=3600) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=3600) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        # "500: Internal Server Error" says nothing, the body does
+        body = e.read().decode(errors="replace")
+        try:
+            body = json.loads(body)["detail"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise RuntimeError(f"HTTP {e.code}: {str(body)[:500]}") from e
 
 
 def _load_refs(stem: str):

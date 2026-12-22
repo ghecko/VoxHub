@@ -143,3 +143,40 @@ def test_a_server_that_refuses_word_times_still_transcribes(cohere_vllm_module):
     transcriber._post_with_retries = post
     assert transcriber.transcribe_segment_words(np.zeros(16000, dtype=np.float32)) == ("bonjour", None)
     assert transcriber.supports_word_timestamps is False
+
+
+def test_a_server_that_breaks_on_word_times_is_asked_for_text(cohere_vllm_module):
+    transcriber, _ = _transcriber(cohere_vllm_module)
+
+    class ServerError(Exception):
+        status_code = 500
+
+    asked = []
+
+    def post(kwargs, timeout, extract=None):
+        asked.append(kwargs["response_format"])
+        if kwargs["response_format"] == "verbose_json":
+            raise RuntimeError("failed after 3 attempts") from ServerError()
+        return "bonjour"
+
+    transcriber._post_with_retries = post
+    audio = np.zeros(16000, dtype=np.float32)
+    assert transcriber.transcribe_segment_words(audio) == ("bonjour", None)
+    assert transcriber.supports_word_timestamps is True  # once can be bad luck
+    assert transcriber.transcribe_segment_words(audio) == ("bonjour", None)
+    assert transcriber.supports_word_timestamps is False
+    assert asked == ["verbose_json", "json"] * 2
+
+
+def test_an_unreachable_server_is_not_asked_twice(cohere_vllm_module):
+    transcriber, _ = _transcriber(cohere_vllm_module)
+    calls = []
+
+    def post(kwargs, timeout, extract=None):
+        calls.append(1)
+        raise RuntimeError("failed after 3 attempts") from ConnectionError("refused")
+
+    transcriber._post_with_retries = post
+    with pytest.raises(RuntimeError):
+        transcriber.transcribe_segment_words(np.zeros(16000, dtype=np.float32))
+    assert len(calls) == 1
