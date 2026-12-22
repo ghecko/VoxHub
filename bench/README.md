@@ -117,8 +117,45 @@ different-voice pair merges up to 0.35. The 0.25 default sits in the middle
 of that gap. Only then set
 `VOXHUB_SPEAKER_MERGE_THRESHOLD` in `.env` (it is read through
 `docker-compose.yaml`; a variable exported in the shell is not passed to the
-container). `num_speakers` / `min_speakers` are a floor the merge never
-crosses, so an exact hint disables it for that file.
+container). `num_speakers` / `min_speakers` are a floor for that merge, except
+for clusters closer than `VOXHUB_SPEAKER_SAME_VOICE_THRESHOLD` (0.20): told
+"4 people", pyannote makes 4 clusters even if that means cutting one voice in
+two. On the Teams call of the set (exact hint 4, two clusters of one voice at
+0.16) the floor alone kept cpWER at 0.681; crossing it gives 0.458.
+`bench/reassign.py --merge-threshold 0.25 --same-voice-threshold 0.2` replays it.
+
+### Regular or exclusive turns
+
+pyannote.audio 4 also returns an *exclusive* diarization (one speaker at a
+time), made to be matched with words. `verbose_json` carries both
+(`diarization`, `diarization_exclusive`), so one run is enough to compare:
+
+```bash
+for t in regular exclusive; do
+  python bench/reassign.py bench/results/last --out bench/results/turns_$t --turns $t
+  python bench/run_bench.py --data bench/data --rescore bench/results/turns_$t --out bench/results/turns_$t \
+    --pipeline wordalign --model cohere:transcribe-2.0-vllm
+done
+```
+
+If `cpwer` is lower with `exclusive`, set `VOXHUB_EXCLUSIVE_TURNS=true`. It is
+off by default because it has not been measured yet.
+
+### Native word times or the CTC aligner
+
+Cohere Transcribe 2 times its own words (80 ms steps through vLLM). The
+`word_timing` form field picks the clock, the text is the same:
+
+```bash
+for w in native ctc; do
+  python bench/run_bench.py --data bench/data --pipeline wordalign --model cohere:transcribe-2.0-vllm \
+    --speakers-from-ref --extra word_timing=$w --out bench/results/cohere_$w
+done
+```
+
+Compare `cpwer`, `der` and `align_s`. The `word_timing` column says what was
+really used: `mixed` or `ctc` in the `native` run means the server's times
+were refused for some chunks (see the API log).
 
 ## 3. Reading the table
 
@@ -149,6 +186,42 @@ crosses, so an exact hint disables it for that file.
 * **RTF** on vLLM should drop with `wordalign` thanks to concurrent chunks;
   on the in-process transformers backend it is roughly unchanged (the
   aligner adds a little, the shorter segment list removes a little).
+
+### Verbatim models and tidied references
+
+A model that writes what was said ("euh", "je je") loses WER against a
+reference that was tidied, or corrected from the draft of a model that tidies.
+`bench/compare.py` puts saved runs side by side, without a GPU, with the WER
+split into substitutions, deletions and insertions, and `wer_nd` / `cpwer_nd`,
+where hesitations and immediate repetitions are out of both sides:
+
+```bash
+python bench/compare.py --data bench/data bench/results/voxtral_new bench/results/cohere_native --show 12
+```
+
+`cpwer_nd_ex` is the same transcript labelled with pyannote's exclusive turns.
+The choice between two models should rest on `wer_nd`, and on references that
+come from neither of them.
+
+### Blind listening
+
+When the references themselves are in doubt, listen: `bench/blind_test.py` cuts
+the passages where two runs disagree and writes one HTML page that plays each
+with both versions, in random order, and says at the end which run was
+preferred and whether the gap could be chance.
+
+```bash
+python bench/blind_test.py --data bench/data bench/results/voxtral_new bench/results/cohere_native
+```
+
+First result (2026-12-22, 40 passages of three French meetings): Cohere Transcribe 2 `verbatim` preferred 29
+times, Voxtral Mini 3B 6 times, 5 undecided, on the very recordings where the WER
+said 0.15-0.25 against 0.06-0.09. The references had been corrected from Voxtral
+drafts, and one held a passage in English that nobody said.
+
+The page contains the audio: keep it with the recordings. Compare runs made with
+the same `--language`; left out, each model guesses, and Voxtral's results move
+from run to run.
 
 ## 4. Benchmarking another backend (VibeVoice-ASR, ...)
 

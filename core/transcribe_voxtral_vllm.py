@@ -203,6 +203,11 @@ class VoxtralVLLMTranscriber(BaseTranscriber):
         # chunks can be in flight at once and vLLM will batch them.
         self.is_remote = True
 
+        # Voxtral loops on noise. _looks_repetitive() below drops an output that
+        # is mostly a short loop; the orchestrator also cuts a loop that comes
+        # after good text or whose period is a whole sentence.
+        self.guard_tail_loops = True
+
         # Lazy-created OpenAI client
         self._client = None
 
@@ -389,8 +394,8 @@ class VoxtralVLLMTranscriber(BaseTranscriber):
 
     # ── Internal helpers ───────────────────────────────────────────────
     def _post_with_retries(
-        self, kwargs: dict, *, timeout: Optional[float] = None
-    ) -> str:
+        self, kwargs: dict, *, timeout: Optional[float] = None, extract=None
+    ):
         """POST the transcription request with simple exponential backoff.
 
         On HTTP-level timeouts we DO NOT retry: a stuck / looping Voxtral
@@ -401,6 +406,9 @@ class VoxtralVLLMTranscriber(BaseTranscriber):
         We retry on connection errors and 5xx-shaped exceptions. 4xx errors
         (bad model id, malformed audio) are re-raised immediately since
         they won't be fixed by retrying.
+
+        ``extract`` turns the response into the return value (default: its
+        plain text).
         """
         # Lazy import to avoid a hard dep on the openai package at module
         # load time — the rest of the file already pays for it on first
@@ -414,7 +422,7 @@ class VoxtralVLLMTranscriber(BaseTranscriber):
                 resp = self._client.audio.transcriptions.create(
                     timeout=effective_timeout, **kwargs
                 )
-                return self._extract_text(resp)
+                return (extract or self._extract_text)(resp)
             except APITimeoutError as e:
                 # Hard timeout → almost certainly a Voxtral hallucination loop.
                 # Drop the segment, do not retry, do not raise.

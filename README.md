@@ -414,7 +414,10 @@ instead of being trimmed, short interjections survive with the right label,
 and the output carries word timestamps (`timestamp_granularities[]=word`)
 and a per-segment `confidence`. When a chunk comes back empty (dropped
 repetition loop, vLLM timeout) it is retried on its two halves rather than
-lost.
+lost, and what still has no text is reported (`warnings`, `untranscribed`).
+With Cohere Transcribe 2 on vLLM the model times its own words and the CTC
+aligner is only loaded for a chunk whose times are unusable
+(`VOXHUB_NATIVE_WORD_TIMES`).
 
 **`legacy`** is the original flow: VAD/diarization first, then each speaker
 turn is transcribed on its own. It needs no aligner model and remains
@@ -522,6 +525,10 @@ python test_jobs.py audio/your_audio_file.mp3
 | `VOXHUB_CHUNK_TARGET_DURATION` | `60` | Preferred chunk length in seconds (`wordalign`) |
 | `VOXHUB_CHUNK_MAX_DURATION` | `180` | Hard ceiling on chunk length (`wordalign`) |
 | `VOXHUB_TRANSCRIBE_CONCURRENCY` | `4` | Concurrent chunk requests to a remote vLLM backend (`wordalign`) |
+| `VOXHUB_NATIVE_WORD_TIMES` | `true` | Use the word times of backends that give them (Cohere Transcribe 2 on vLLM) instead of the CTC aligner, which is then only loaded for a chunk they could not time. The other backends always use the aligner |
+| `VOXHUB_EXCLUSIVE_TURNS` | `false` | Label words with pyannote's exclusive diarization (one speaker at a time). Compare first: `bench/README.md` |
+| `VOXHUB_SPEAKER_SAME_VOICE_THRESHOLD` | `0.20` | Speaker clusters closer than this merge even when `num_speakers` asks for more. `0` = the count always wins |
+| `VOXHUB_MAX_FAILED_FRACTION` | `0.2` | Share of the speech that may be missing because of failed chunks before the whole transcription fails (`0` = any failed chunk fails it). The holes are listed in `untranscribed` |
 | `VOXHUB_SEGMENT_MAX_PAUSE` | `1.0` | Silence (s) that starts a new display segment (`wordalign`) |
 | `VOXHUB_VAD` | `hybrid` | VAD mode (legacy pipeline): `silero`, `pyannote`, `hybrid`, `none` |
 | `VOXHUB_DIARIZE` | `true` | Enable speaker diarization |

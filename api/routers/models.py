@@ -2,6 +2,7 @@ from typing import Annotated, List
 from fastapi import APIRouter, Depends, Form
 from fastapi.responses import JSONResponse
 from api.config import get_config, ServerConfig
+from api.middleware import ApiKeyDependency
 from api.transcriber import get_transcription_service, TranscriptionService
 from core.registry import list_supported_models
 
@@ -34,7 +35,7 @@ async def list_loaded_models_endpoint(
     loaded = service.list_loaded_models()
     return JSONResponse(content={"models": loaded})
 
-@router.post("/models/load", tags=["Models"])
+@router.post("/models/load", tags=["Models"], dependencies=[ApiKeyDependency])
 async def load_model_endpoint(
     model: Annotated[str, Form()],
     config: Annotated[ServerConfig, Depends(get_config)]
@@ -49,7 +50,7 @@ async def load_model_endpoint(
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
-@router.post("/models/unload", tags=["Models"])
+@router.post("/models/unload", tags=["Models"], dependencies=[ApiKeyDependency])
 async def unload_model_endpoint(
     model: Annotated[str, Form()],
     config: Annotated[ServerConfig, Depends(get_config)]
@@ -65,7 +66,7 @@ async def unload_model_endpoint(
         return JSONResponse(content={"status": "error", "message": f"Model {model} not found or not loaded"}, status_code=404)
 
 
-@router.post("/models/free", tags=["Models"])
+@router.post("/models/free", tags=["Models"], dependencies=[ApiKeyDependency])
 async def free_resources_endpoint(
     config: Annotated[ServerConfig, Depends(get_config)],
     unload_models: Annotated[bool, Form()] = False,

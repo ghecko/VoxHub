@@ -49,6 +49,16 @@ def main() -> int:
         "diarization_distances (run the server with VOXHUB_SPEAKER_MERGE_THRESHOLD=0 to "
         "get unmerged turns + the full matrix, then sweep this offline)",
     )
+    ap.add_argument(
+        "--same-voice-threshold", type=float, default=0.0,
+        help="With --merge-threshold: clusters closer than this merge even below the floor "
+        "(VOXHUB_SPEAKER_SAME_VOICE_THRESHOLD on the server)",
+    )
+    ap.add_argument(
+        "--turns", choices=("regular", "exclusive"), default="regular",
+        help="Which saved turns label the words: 'diarization' or 'diarization_exclusive' "
+        "(at most one speaker at a time; runs saved before that field are left on regular)",
+    )
     ap.add_argument("--max-pause", type=float, default=1.0, help="words_to_segments: silence that starts a segment")
     ap.add_argument("--max-duration", type=float, default=30.0)
     args = ap.parse_args()
@@ -65,6 +75,7 @@ def main() -> int:
             continue
         words = hyp.get("words") or [w for s in hyp.get("segments", []) for w in (s.get("words") or [])]
         turns = hyp.get("diarization")
+        exclusive = hyp.get("diarization_exclusive")
         if hyp.get("pipeline") != "wordalign" or not words or not turns:
             shutil.copyfile(path, dst)
             continue
@@ -79,24 +90,28 @@ def main() -> int:
             mapping = plan_cluster_merges(
                 hyp["diarization_distances"], dict(durations), args.merge_threshold,
                 int(floor) if floor else None,
+                args.same_voice_threshold,
             )
             turns = [{**t, "speaker": mapping.get(t["speaker"], t["speaker"])} for t in turns]
             hyp["diarization"] = turns
+            if exclusive:
+                exclusive = [{**t, "speaker": mapping.get(t["speaker"], t["speaker"])} for t in exclusive]
+                hyp["diarization_exclusive"] = exclusive
             hyp["diarization_merges"] = [
                 {"from": a, "into": b, "distance": hyp["diarization_distances"][a][b]}
                 for a, b in sorted(mapping.items())
             ]
-        words = sorted(({k: w[k] for k in ("word", "start", "end", "score") if k in w} for w in words),
+        words = sorted(({k: w[k] for k in ("word", "start", "end", "score") if w.get(k) is not None} for w in words),
                        key=lambda w: w["start"])
         words = assign_word_speakers(
-            words, turns,
+            words, exclusive if args.turns == "exclusive" and exclusive else turns,
             max_gap=args.max_gap, min_overlap=args.min_overlap,
             ambiguity=args.ambiguity, continuity_window=args.continuity_window,
         )
         segments = words_to_segments(words, max_pause=args.max_pause, max_duration=args.max_duration)
         hyp["segments"] = [
             {"id": i, "start": s["start"], "end": s["end"], "text": s["text"], "speaker": s["speaker"],
-             "confidence": s.get("confidence", 0.0), "words": s["words"]}
+             **({"confidence": s["confidence"]} if "confidence" in s else {}), "words": s["words"]}
             for i, s in enumerate(segments)
         ]
         hyp["words"] = [w for s in hyp["segments"] for w in s["words"]]

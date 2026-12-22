@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Écoute à l'aveugle</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2330;--soft:#5d6778;--line:#d9dee7;--mark:#fde9a9;--go:#2456c7;--goink:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1b212b;--ink:#e8ecf3;--soft:#9aa5b8;--line:#323b4a;--mark:#5a4a12;--go:#7ea6ff;--goink:#10141b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:28px 16px 60px}
+h1{font-size:22px;margin:0 0 4px}
+p{margin:0 0 12px}.soft{color:var(--soft);font-size:15px}
+progress{width:100%;height:8px;accent-color:var(--go);margin:12px 0 18px}
+audio{width:100%;margin-bottom:16px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.pair{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;text-align:left;font:inherit;color:inherit;cursor:pointer}
+.card:hover{border-color:var(--go)}.card b{display:block;font-size:14px;color:var(--soft);margin-bottom:6px}
+mark{background:var(--mark);color:inherit;border-radius:3px;padding:0 3px}
+.empty{color:var(--soft);font-style:italic}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+button.b{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px 14px;font:inherit;font-size:15px;color:inherit;cursor:pointer}
+button.b:hover{border-color:var(--go)}button.main{background:var(--go);border-color:var(--go);color:var(--goink)}
+:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:13px}
+table{border-collapse:collapse;width:100%;margin:12px 0}td,th{border-bottom:1px solid var(--line);padding:8px 6px;text-align:left}
+textarea{width:100%;height:170px;font:14px/1.4 ui-monospace,monospace;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+const DATA = /*DATA*/null;
+const app = document.getElementById('app');
+const votes = [];
+const LABEL = {a: 'A', b: 'B', same: 'Équivalentes', none: 'Les deux fausses', unsure: 'Inaudible'};
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+function text(parts) {
+  const span = el('span');
+  if (parts[0]) span.append('… ' + parts[0] + ' ');
+  span.append(parts[1] ? el('mark', {textContent: parts[1]}) : el('span', {className: 'empty', textContent: '[rien]'}));
+  if (parts[2]) span.append(' ' + parts[2] + ' …');
+  return span;
+}
+function vote(choice) { votes.push(choice); show(); }
+function show() {
+  const i = votes.length;
+  if (i >= DATA.items.length) return end();
+  const item = DATA.items[i];
+  const audio = el('audio', {controls: true, src: 'data:audio/mpeg;base64,' + item.audio});
+  const card = (letter, k) => { const c = el('button', {className: 'card', onclick: () => vote(letter)}, el('b', {textContent: 'Version ' + letter.toUpperCase()}), text(item.texts[k])); return c; };
+  const other = (choice, key) => { const b = el('button', {className: 'b', onclick: () => vote(choice)}, LABEL[choice] + ' ', el('kbd', {textContent: key})); return b; };
+  const row = el('div', {className: 'row'}, other('same', '3'), other('none', '4'), other('unsure', '5'));
+  const tools = el('div', {className: 'row'});
+  if (i) tools.append(el('button', {className: 'b', textContent: 'Revenir au précédent', onclick: () => { votes.pop(); show(); }}));
+  tools.append(el('button', {className: 'b', textContent: 'Arrêter et voir le résultat', onclick: end}));
+  app.replaceChildren(
+    el('h1', {textContent: `Passage ${i + 1} sur ${DATA.items.length}`}),
+    el('p', {className: 'soft', textContent: 'Quelle version rend le mieux ce qui est dit ? Seule la partie surlignée diffère. Les « euh » et les répétitions ont été retirés des deux.'}),
+    el('progress', {max: DATA.items.length, value: i}), audio,
+    el('div', {className: 'pair'}, card('a', 0), card('b', 1)), row,
+    el('p', {className: 'soft', style: 'margin-top:12px'}, el('kbd', {textContent: '1'}), ' A  ', el('kbd', {textContent: '2'}), ' B  ', el('kbd', {textContent: 'Espace'}), ' réécouter'), tools);
+  audio.play().catch(() => {});
+}
+function end() {
+  const count = {}; DATA.names.forEach(n => count[n] = 0); let same = 0, none = 0, unsure = 0;
+  const lines = votes.map((v, i) => {
+    const it = DATA.items[i], who = v === 'a' ? DATA.names[it.order[0]] : v === 'b' ? DATA.names[it.order[1]] : null;
+    if (who) count[who]++; else if (v === 'same') same++; else if (v === 'none') none++; else unsure++;
+    return `${it.file} ${it.at}s: ${who || LABEL[v]}`;
+  });
+  const [x, y] = DATA.names, n = count[x] + count[y], hi = Math.max(count[x], count[y]);
+  // Test des signes : la chance d'un écart au moins aussi grand entre deux versions de même valeur
+  let p = 0, c = 1; for (let k = 0; k <= n; k++) { if (k >= hi) p += c; c = c * (n - k) / (k + 1); }
+  p = n ? Math.min(1, 2 * p / 2 ** n) : 1;
+  const verdict = !n ? 'Aucune préférence exprimée.' : p < 0.05 ? `L'écart est net (il y a ${(p * 100).toFixed(1)} % de chances de l'obtenir par hasard).`
+    : `L'écart peut être dû au hasard (${Math.round(p * 100)} % de chances) : il faudrait plus de passages.`;
+  const summary = [`Écoute à l'aveugle, ${votes.length} passages`, `${x}: ${count[x]}`, `${y}: ${count[y]}`, `équivalentes: ${same}`, `les deux fausses: ${none}`, `inaudible: ${unsure}`, `p = ${p.toFixed(3)}`, '', ...lines].join('\n');
+  const area = el('textarea', {readOnly: true, value: summary});
+  const table = el('table'); [[x, count[x]], [y, count[y]], ['Équivalentes', same], ['Les deux fausses', none], ['Inaudible', unsure]]
+    .forEach(([k, v]) => table.append(el('tr', {}, el('td', {textContent: k}), el('td', {textContent: v}))));
+  const copy = el('button', {className: 'b main', textContent: 'Copier le résultat', onclick: () => {
+    area.select(); const done = () => copy.textContent = 'Copié';
+    navigator.clipboard ? navigator.clipboard.writeText(summary).then(done, () => { document.execCommand('copy'); done(); }) : (document.execCommand('copy'), done()); }});
+  const row = el('div', {className: 'row'}, copy);
+  if (votes.length < DATA.items.length) row.append(el('button', {className: 'b', textContent: 'Reprendre', onclick: show}));
+  app.replaceChildren(el('h1', {textContent: 'Résultat'}), el('p', {textContent: verdict}), table, area, row);
+}
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || !app.querySelector('audio')) return;
+  const choice = {1: 'a', 2: 'b', 3: 'same', 4: 'none', 5: 'unsure'}[e.key];
+  if (choice) { e.preventDefault(); vote(choice); }
+  else if (e.key === ' ') { e.preventDefault(); const a = app.querySelector('audio'); a.currentTime = 0; a.play(); }
+});
+app.replaceChildren(el('h1', {textContent: "Écoute à l'aveugle"}),
+  el('p', {textContent: `${DATA.items.length} passages courts où deux modèles ne sont pas d'accord. Écoute, puis choisis la version la plus juste. Tu sauras à la fin laquelle était à qui.`}),
+  el('button', {className: 'b main', textContent: 'Commencer', onclick: show}));
+</script>
+</body>
+</html>

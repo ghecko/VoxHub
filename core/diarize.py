@@ -22,6 +22,17 @@ _PYANNOTE_STEP_PROGRESS: Dict[str, float] = {
 }
 
 
+class DiarizationStopped(Exception):
+    """Raised inside the pipeline when the caller no longer wants the result."""
+
+
+def _turns(annotation) -> List[Dict]:
+    return [
+        {"start": turn.start, "end": turn.end, "speaker": speaker}
+        for turn, _, speaker in annotation.itertracks(yield_label=True)
+    ]
+
+
 class DiarizationAnalyzer:
     def __init__(self, model_id: str = "pyannote/speaker-diarization-community-1", auth_token: str = None):
         self.pipeline = Pipeline.from_pretrained(
@@ -56,6 +67,8 @@ class DiarizationAnalyzer:
         min_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
         on_progress: Optional[Callable[[str, float], None]] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
+        extras: Optional[Dict] = None,
     ) -> List[Dict]:
         """
         Diarize preloaded audio and return speaker segments.
@@ -64,6 +77,12 @@ class DiarizationAnalyzer:
         Args:
             on_progress: optional callback(step_name, fraction_0_to_1) called
                          when pyannote enters a new internal processing step.
+            should_stop: optional callback polled between batches; once it
+                         returns True the run ends with DiarizationStopped
+                         instead of keeping the GPU for a result nobody wants.
+            extras:      optional dict that receives ``exclusive_turns``, the
+                         same diarization with at most one speaker at a time
+                         (pyannote.audio 4), made to be matched with words.
         """
         # Copy to ensure the array is writable before converting to a torch tensor
         waveform = torch.from_numpy(audio.copy()).unsqueeze(0)
@@ -80,12 +99,16 @@ class DiarizationAnalyzer:
         if max_speakers is not None:
             kwargs["max_speakers"] = max_speakers
 
-        # If we have a progress callback, create a pyannote hook that translates
-        # internal step notifications into progress updates.
-        if on_progress is not None:
-            def _pyannote_hook(step_name: str, step_artifact, file):
+        # A pyannote hook translates internal step notifications into progress
+        # updates, and is the only place a running pipeline can be stopped.
+        # Long steps call it after every batch with ``total``/``completed``:
+        # it must accept them, or the run falls into the TypeError branch.
+        if on_progress is not None or should_stop is not None:
+            def _pyannote_hook(step_name: str, step_artifact, file=None, total=None, completed=None):
+                if should_stop is not None and should_stop():
+                    raise DiarizationStopped(f"stopped during {step_name}")
                 frac = _PYANNOTE_STEP_PROGRESS.get(step_name, None)
-                if frac is not None:
+                if frac is not None and on_progress is not None:
                     logger.debug("[Diarize] pyannote step: %s (%.0f%%)", step_name, frac * 100)
                     on_progress(step_name, frac)
 
@@ -104,11 +127,7 @@ class DiarizationAnalyzer:
         else:
             diarization = output
 
-        segments = []
-        for turn, _, speaker in diarization.itertracks(yield_label=True):
-            segments.append({
-                "start": turn.start,
-                "end": turn.end,
-                "speaker": speaker
-            })
-        return segments
+        exclusive = getattr(output, "exclusive_speaker_diarization", None)
+        if extras is not None and exclusive is not None:
+            extras["exclusive_turns"] = _turns(exclusive)
+        return _turns(diarization)

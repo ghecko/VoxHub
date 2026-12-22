@@ -54,6 +54,7 @@ AUDIO_EXT = (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".hda", ".webm")
 
 
 def _post(api: str, api_key: Optional[str], audio_path: str, form: Dict[str, str]) -> Dict:
+    import urllib.error
     import urllib.request
     import uuid
 
@@ -71,8 +72,17 @@ def _post(api: str, api_key: Optional[str], audio_path: str, form: Dict[str, str
     req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
-    with urllib.request.urlopen(req, timeout=3600) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=3600) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        # "500: Internal Server Error" says nothing, the body does
+        body = e.read().decode(errors="replace")
+        try:
+            body = json.loads(body)["detail"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise RuntimeError(f"HTTP {e.code}: {str(body)[:500]}") from e
 
 
 def _load_refs(stem: str):
@@ -229,6 +239,10 @@ def main() -> int:
                 effective_mode = hyp.get("transcript_mode") or transcript_mode
                 if effective_mode:
                     row["transcript_mode"] = effective_mode
+                if hyp.get("word_timing"):
+                    row["word_timing"] = hyp["word_timing"]
+                if hyp.get("untranscribed"):
+                    row["lost_s"] = round(sum(x["end"] - x["start"] for x in hyp["untranscribed"]), 1)
                 row.update(score(hyp, ref_segments, diar_ref, text_ref, args.collar))
                 dur = hyp.get("duration")
                 if elapsed and dur:
@@ -245,7 +259,7 @@ def main() -> int:
     with open(os.path.join(args.out, "results.json"), "w", encoding="utf-8") as f:
         json.dump(rows, f, ensure_ascii=False, indent=1)
 
-    cols = ["file", "pipeline", "model", "transcript_mode", "wer", "cpwer", "der", "der_miss", "der_fa", "der_conf", "der_turns", "merges", "n_speakers", "n_segments", "vad_s", "asr_s", "align_s", "rtf", "elapsed_s"]
+    cols = ["file", "pipeline", "model", "transcript_mode", "word_timing", "wer", "cpwer", "der", "der_miss", "der_fa", "der_conf", "der_turns", "merges", "n_speakers", "n_segments", "lost_s", "vad_s", "asr_s", "align_s", "rtf", "elapsed_s"]
     present = [c for c in cols if any(c in r for r in rows)]
     widths = {c: max(len(c), *(len(str(r.get(c, ""))) for r in rows)) for c in present}
     print()

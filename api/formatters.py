@@ -62,7 +62,8 @@ def format_transcription(
                         "start": w["start"],
                         "end": w["end"],
                         "speaker": w.get("speaker", item["speaker"]),
-                        "score": w.get("score", 0.0),
+                        # Absent on words the ASR model timed itself
+                        **({"score": w["score"]} if w.get("score") is not None else {}),
                     }
                     for w in seg["words"]
                 ]
@@ -82,6 +83,12 @@ def format_transcription(
             body["words"] = [w for s in segments for w in s.get("words", [])]
         if meta.get("pipeline"):
             body["pipeline"] = meta["pipeline"]
+        if meta.get("word_timing"):
+            # VoxHub extension: what timed the words ("native", "ctc", "mixed")
+            body["word_timing"] = meta["word_timing"]
+        if meta.get("untranscribed"):
+            # VoxHub extension: stretches with speech but no text
+            body["untranscribed"] = meta["untranscribed"]
         if meta.get("transcript_mode"):
             body["transcript_mode"] = meta["transcript_mode"]
         if meta.get("timings"):
@@ -91,7 +98,7 @@ def format_transcription(
             # VoxHub extension: raw speaker turns, independent of how the
             # pipeline regrouped words/segments (DER on turns, tuning).
             body["diarization"] = meta["diarization"]
-            for key in ("diarization_merges", "diarization_distances"):
+            for key in ("diarization_exclusive", "diarization_merges", "diarization_distances"):
                 if meta.get(key):
                     body[key] = meta[key]
         if warnings:

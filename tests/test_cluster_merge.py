@@ -44,3 +44,30 @@ def test_plan_merges_respects_min_speakers_floor():
     out = plan_cluster_merges(dist, dict(dur), threshold=0.45, min_speakers=2)
     assert len(out) == 1  # three labels, floor two: exactly one merge
     assert plan_cluster_merges(dist, dict(dur), threshold=0.45, min_speakers=3) == {}
+
+
+# ── exact speaker count vs one voice cut in two ──
+
+def _teams_call():
+    """Distances measured on a Teams call diarized with num_speakers=4."""
+    pairs = {("A", "B"): 0.415, ("A", "C"): 0.501, ("A", "D"): 0.403,
+             ("B", "C"): 0.567, ("B", "D"): 0.160, ("C", "D"): 0.635}
+    out = {x: {} for x in "ABCD"}
+    for (a, b), d in pairs.items():
+        out[a][b] = out[b][a] = d
+    return out, {"A": 60.0, "B": 40.0, "C": 20.0, "D": 25.0}
+
+
+def test_the_requested_count_does_not_keep_one_voice_in_two():
+    distances, durations = _teams_call()
+    assert plan_cluster_merges(distances, dict(durations), 0.25, 4) == {}
+    assert plan_cluster_merges(distances, dict(durations), 0.25, 4, 0.20) == {"D": "B"}
+
+
+def test_below_the_count_only_the_same_voice_threshold_applies():
+    distances = {"A": {"B": 0.22}, "B": {"A": 0.22}}
+    durations = {"A": 10.0, "B": 5.0}
+    assert plan_cluster_merges(distances, dict(durations), 0.25, 2, 0.20) == {}
+    assert plan_cluster_merges(distances, dict(durations), 0.25, 1, 0.20) == {"B": "A"}
+    # and it never makes the merge looser than its threshold
+    assert plan_cluster_merges(distances, dict(durations), 0.15, 1, 0.30) == {}

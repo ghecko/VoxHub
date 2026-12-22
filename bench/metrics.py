@@ -35,6 +35,30 @@ def normalize_text(text: str, strip_accents: bool = False) -> List[str]:
     return t.split()
 
 
+# Hesitations, which a verbatim transcript keeps and most references do not
+_HESITATIONS = {"euh", "euhm", "heu", "hum", "hmm", "hm", "mm", "mmh", "mhm", "uh", "um", "uhm", "erm"}
+
+
+def without_disfluencies(text: str) -> str:
+    """*text* without hesitations and immediate repetitions ("je je", "on a on a").
+
+    A model told to write what was said keeps them, a model that tidies up does
+    not, and a reference corrected from the second kind of draft charges the
+    first one an insertion for each. Applied to both sides, it compares what
+    was understood. Real repetitions ("très très bien") go too, on both sides.
+    """
+    out: List[str] = []
+    for word in normalize_text(text):
+        if word in _HESITATIONS:
+            continue
+        out.append(word)
+        for size in (3, 2, 1):
+            if len(out) >= 2 * size and out[-size:] == out[-2 * size:-size]:
+                del out[-size:]
+                break
+    return " ".join(out)
+
+
 def _edit_distance(a: Sequence[str], b: Sequence[str]) -> Tuple[int, int, int]:
     """Return (substitutions, deletions, insertions) of the optimal alignment a→b."""
     n, m = len(a), len(b)

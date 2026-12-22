@@ -32,26 +32,33 @@ def plan_cluster_merges(
     durations: Dict[str, float],
     threshold: float,
     min_speakers: Optional[int] = None,
+    same_voice_threshold: float = 0.0,
 ) -> Dict[str, str]:
     """Decide which speaker labels to fold into which.
 
     Greedy agglomerative: repeatedly merge the closest pair below
     ``threshold`` (average linkage on the stored distances), never going
-    below ``min_speakers`` labels. The label with more speech survives.
+    below ``min_speakers`` labels, except for pairs closer than
+    ``same_voice_threshold``: told "4 people", pyannote makes 4 clusters even
+    when that means cutting one voice in two, and two clusters that close are
+    one voice whatever the count says. The label with more speech survives.
     Returns ``{absorbed_label: surviving_label}`` with chains already
     resolved, so it can be applied with a single dict lookup per turn.
     """
     if not distances or threshold <= 0:
         return {}
+    # Never looser than the ordinary merge
+    same_voice_threshold = min(max(same_voice_threshold, 0.0), threshold)
     alive = {a: {a} for a in distances}          # surviving label -> member labels
     dist = {a: dict(v) for a, v in distances.items()}
     floor = max(int(min_speakers or 0), 1)
     mapping: Dict[str, str] = {}
-    while len(alive) > floor:
+    while len(alive) > 1:
+        limit = threshold if len(alive) > floor else same_voice_threshold
         best = None
         for a in alive:
             for b, d in dist[a].items():
-                if b in alive and a < b and d < threshold and (best is None or d < best[0]):
+                if b in alive and a < b and d < limit and (best is None or d < best[0]):
                     best = (d, a, b)
         if best is None:
             break
@@ -82,6 +89,7 @@ def merge_speaker_clusters(
     min_speakers: Optional[int] = None,
     hf_token: Optional[str] = None,
     model_id: Optional[str] = None,
+    same_voice_threshold: float = 0.0,
 ) -> Dict:
     """Merge diarization clusters that are the same voice.
 
@@ -91,7 +99,7 @@ def merge_speaker_clusters(
     profile. Clusters whose ``pyannote/embedding`` vectors are closer than
     ``threshold`` (cosine distance) are relabelled to the one with more
     speech. ``min_speakers`` (or an exact ``num_speakers``) is a floor the
-    merge never crosses.
+    merge only crosses for clusters closer than ``same_voice_threshold``.
 
     Returns ``{"turns": relabelled turns, "merges": [{from, into, distance}],
     "distances": pairwise matrix}``; the matrix is what you look at to set
@@ -114,7 +122,7 @@ def merge_speaker_clusters(
     # Labels too short to embed still count towards the floor.
     floor = (min_speakers or 0) - (len(labels) - len(embeddings))
     # threshold <= 0: measure only (the matrix is what calibrates the threshold).
-    mapping = plan_cluster_merges(distances, dict(durations), threshold, floor) if threshold > 0 else {}
+    mapping = plan_cluster_merges(distances, dict(durations), threshold, floor, same_voice_threshold) if threshold > 0 else {}
     merges = [
         {"from": a, "into": b, "distance": round(distances[a][b], 3)}
         for a, b in sorted(mapping.items())

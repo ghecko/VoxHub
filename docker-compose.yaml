@@ -278,6 +278,18 @@ services:
       # Calibrated on HiDock meetings (bench/README.md): same voice 0.10-0.13,
       # different voices 0.35+. 0.25 is the safe default, 0.3 the aggressive one.
       - VOXHUB_SPEAKER_MERGE_THRESHOLD=${VOXHUB_SPEAKER_MERGE_THRESHOLD:-0.25}
+      # Below this distance two clusters are one voice even when num_speakers
+      # asks for more (0 = the requested count always wins).
+      - VOXHUB_SPEAKER_SAME_VOICE_THRESHOLD=${VOXHUB_SPEAKER_SAME_VOICE_THRESHOLD:-0.20}
+      # Label words with pyannote's one-speaker-at-a-time turns (compare first:
+      # bench/README.md, "Regular or exclusive turns").
+      - VOXHUB_EXCLUSIVE_TURNS=${VOXHUB_EXCLUSIVE_TURNS:-false}
+      # Word times from the ASR model when it gives them (Cohere Transcribe 2);
+      # false = always the CTC aligner. The other models always use the aligner.
+      - VOXHUB_NATIVE_WORD_TIMES=${VOXHUB_NATIVE_WORD_TIMES:-true}
+      # Share of the speech that may be missing (failed chunks) before a
+      # transcription fails as a whole.
+      - VOXHUB_MAX_FAILED_FRACTION=${VOXHUB_MAX_FAILED_FRACTION:-0.2}
       # Always emit the cluster distance matrix (needed to calibrate the merge).
       - VOXHUB_SPEAKER_DISTANCES=${VOXHUB_SPEAKER_DISTANCES:-true}
       # Speaker embedding space (voice profiles, cluster merge). 'diarization'

@@ -427,6 +427,21 @@ class TranscriptionService:
             kwargs["transcript_mode"] = transcript_mode
         return transcriber.transcribe_segment(audio, **kwargs)
 
+    @classmethod
+    def _transcribe_backend_words(cls, transcriber, audio, language, context, transcript_mode, native):
+        """``(text, words)``; ``words`` is None when they still need aligning,
+        which is always the case of a backend without word times."""
+        # Read again for every chunk: a backend turns it off when its server
+        # refuses the option.
+        if not (native and getattr(transcriber, "supports_word_timestamps", False)):
+            return cls._transcribe_backend_segment(
+                transcriber, audio, language, context, transcript_mode
+            ), None
+        kwargs = {"language": language, "context": context}
+        if getattr(transcriber, "supports_transcript_mode", False):
+            kwargs["transcript_mode"] = transcript_mode
+        return transcriber.transcribe_segment_words(audio, **kwargs)
+
     def _fast_speech_regions(self, audio, sampling_rate: int):
         """Speech regions for a fast-lane request, on that lane's own Silero
         instance, one request at a time (a dictation takes it about 10 ms
@@ -556,6 +571,7 @@ class TranscriptionService:
         context_bias: Optional[List[str]] = None,
         align: Optional[bool] = None,
         transcript_mode: Optional[str] = None,
+        word_timing: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Transcribe *audio_path* and return a result dict::
 
@@ -565,6 +581,8 @@ class TranscriptionService:
               "duration": 1234.5,          # real audio duration in seconds
               "pipeline": "wordalign" | "legacy",
               "warnings": [...],
+              "word_timing": "native" | "ctc" | "mixed",  # wordalign: what timed the words
+              "untranscribed": [{start, end, reason}, ...],  # speech without text, when any
               "speaker_embeddings": {...}, # only when requested
               "speaker_embedding_model": {"id": ..., "dim": ...},
               "timings": {"queue": 0.0, "transcribe": 1.2, ..., "total": 1.6},  # seconds per stage
@@ -652,9 +670,18 @@ class TranscriptionService:
             # Aligner load (~1.2 GB for MMS_FA on first use) happens off the loop.
             # The fast path never touches the aligner, so it neither waits for
             # that load nor falls back to legacy when the aligner is missing.
+            # Neither does a backend that times its words: the aligner is then
+            # loaded later, and only if a chunk needs it.
+            can_time = getattr(asr_model, "supports_word_timestamps", False)
+            native_words = (
+                pipeline == "wordalign" and not skip_align and can_time
+                and (word_timing or ("native" if self.config.native_word_times else "ctc")) == "native"
+            )
+            if word_timing == "native" and not can_time:
+                warnings.append(f"word_timing=native ignored: {model_spec} gives no word times")
             t_stage = time.monotonic()
             aligner_missing = (
-                pipeline == "wordalign" and not skip_align
+                pipeline == "wordalign" and not skip_align and not native_words
                 and await asyncio.to_thread(self._get_aligner) is None
             )
             timings["aligner_load"] = time.monotonic() - t_stage
@@ -672,7 +699,7 @@ class TranscriptionService:
                     audio, model_spec, lang_hint, prompt, diarize,
                     request_id, job_id, speaker_hints, warnings, diagnostics,
                     align=not skip_align, timings=timings, fast=fast,
-                    transcript_mode=transcript_mode,
+                    transcript_mode=transcript_mode, native_words=native_words,
                 )
             else:
                 if diarize and vad_mode == "silero":
@@ -699,18 +726,24 @@ class TranscriptionService:
                 result["transcript_mode"] = transcript_mode or getattr(
                     asr_model, "transcript_mode", "verbatim"
                 )
+            for key in ("word_timing", "untranscribed"):
+                if diagnostics.get(key):
+                    result[key] = diagnostics[key]
             if diagnostics.get("turns"):
                 # Raw diarization turns (pyannote, before any per-pipeline
                 # processing). verbose_json exposes them as ``diarization``.
-                result["diarization"] = [
-                    {
-                        "start": round(float(t["start"]), 3),
-                        "end": round(float(t["end"]), 3),
-                        "speaker": t.get("speaker", "SPEAKER_00"),
-                    }
-                    for t in diagnostics["turns"]
-                    if float(t["end"]) > float(t["start"])
-                ]
+                for key, source in (("diarization", "turns"), ("diarization_exclusive", "exclusive_turns")):
+                    if not diagnostics.get(source):
+                        continue
+                    result[key] = [
+                        {
+                            "start": round(float(t["start"]), 3),
+                            "end": round(float(t["end"]), 3),
+                            "speaker": t.get("speaker", "SPEAKER_00"),
+                        }
+                        for t in diagnostics[source]
+                        if float(t["end"]) > float(t["start"])
+                    ]
                 if diagnostics.get("merges"):
                     result["diarization_merges"] = diagnostics["merges"]
                 if diagnostics.get("distances"):
@@ -780,7 +813,7 @@ class TranscriptionService:
             from core.speaker_merge import merge_speaker_clusters
             out = await asyncio.to_thread(
                 merge_speaker_clusters, audio, turns, threshold, 16000, floor, self.config.hf_token,
-                self.config.embedding_model,
+                self.config.embedding_model, self.config.speaker_same_voice_threshold,
             )
         except Exception as e:
             logger.warning(f"[{request_id}] Speaker cluster merge skipped: {e}")
@@ -935,7 +968,27 @@ class TranscriptionService:
     # Pipeline B — wordalign (transcribe chunks ∥ diarize → align → assign)
     # ------------------------------------------------------------------
 
-    async def _run_wordalign(
+    async def _run_wordalign(self, *args, **kwargs) -> List[Dict]:
+        """Run pipeline B (see ``_wordalign``) and leave nothing behind.
+
+        Diarization runs in a thread beside the transcription. When the
+        request fails or is cancelled first, that thread used to go on: the
+        slot was given to the next recording while pyannote was still using
+        the GPU for this one. It is told to stop, and waited for, before the
+        slot is released.
+        """
+        background: Dict[str, Any] = {}
+        try:
+            return await self._wordalign(*args, background=background, **kwargs)
+        finally:
+            task = background.get("diarization")
+            if task is not None and not task.done():
+                background["stop"].set()
+                await asyncio.wait({task})
+            if task is not None and task.done() and not task.cancelled():
+                task.exception()  # read it, or asyncio reports it as lost
+
+    async def _wordalign(
         self, audio, model_spec: str, language: Optional[str], prompt: Optional[str],
         diarize: bool, request_id: str, job_id: Optional[str],
         speaker_hints: Dict[str, Any], warnings: List[str],
@@ -944,15 +997,20 @@ class TranscriptionService:
         timings: Optional[Dict[str, float]] = None,
         fast: bool = False,
         transcript_mode: Optional[str] = None,
+        native_words: bool = False,
+        background: Optional[Dict[str, Any]] = None,
     ) -> List[Dict]:
         """Run pipeline B. ``diagnostics``, when given, receives the raw pyannote
         ``turns`` so the caller can expose them (bench DER, offline tuning of
         the word→speaker rule). ``align=False`` skips forced alignment (word
         times spread evenly inside each chunk); ``timings`` receives the
         seconds spent in each stage; ``fast`` is a request running beside the
-        main queue (see ``_slot``)."""
+        main queue (see ``_slot``); ``native_words`` takes the word times from
+        the ASR backend where it gives them; ``background`` receives the
+        diarization task and the event that stops it."""
         from core.chunking import build_chunks, split_chunk
         from core.align import assign_word_speakers, words_to_segments, uniform_word_times, split_words
+        from core.repetition import trim_tail_loop
 
         sampling_rate = 16000
         duration = len(audio) / sampling_rate
@@ -1000,13 +1058,17 @@ class TranscriptionService:
         # pyannote needs the *whole* file for consistent speaker labels, so
         # it runs once on the full audio, concurrently with transcription.
         diar_task = None
+        diar_extras: Dict[str, Any] = {}
         if diarize:
+            stop = threading.Event()
             diar_task = asyncio.ensure_future(
                 asyncio.to_thread(
                     self.get_vad("pyannote").detect,
-                    audio, diarize=True, **speaker_hints,
+                    audio, diarize=True, should_stop=stop.is_set, extras=diar_extras, **speaker_hints,
                 )
             )
+            if background is not None:
+                background.update(diarization=diar_task, stop=stop)
 
         # ── 4. Transcribe chunks (concurrently for remote backends) ───
         self._check_cancelled(job_id, "before transcription")
@@ -1017,6 +1079,33 @@ class TranscriptionService:
         sem = asyncio.Semaphore(concurrency)
 
         texts: Dict[int, str] = {}          # chunk index → text
+        native: Dict[int, Optional[List[Dict]]] = {}  # chunk index → words timed by the backend
+        guard_loops = getattr(transcriber, "guard_tail_loops", False)
+
+        # Speech that ends up without text. It used to vanish from the
+        # transcript with nothing but a log line.
+        lost: List[Dict] = []
+        failure: Dict[str, Any] = {"speech": 0.0, "error": None, "abort": False}
+
+        def _speech_in(start: float, end: float) -> float:
+            return sum(max(0.0, min(end, r["end"]) - max(start, r["start"])) for r in speech)
+
+        total_speech = max(_speech_in(0.0, duration), 1e-3)
+
+        def _chunk_failed(chunk: Dict, error: Exception):
+            """Go on without this chunk, unless too much would be missing."""
+            seconds = _speech_in(chunk["start"], chunk["end"]) or (chunk["end"] - chunk["start"])
+            failure["speech"] += seconds
+            failure["error"] = failure["error"] or error
+            if failure["speech"] > self.config.max_failed_fraction * total_speech:
+                failure["abort"] = True
+                raise error
+            logger.error(
+                f"[{request_id}] Chunk [{chunk['start']:.1f}-{chunk['end']:.1f}s] failed, "
+                f"going on without it: {error}"
+            )
+            lost.append({"start": chunk["start"], "end": chunk["end"], "reason": "error"})
+
         done_count = [0]
         total = [len(chunks)]
 
@@ -1032,7 +1121,8 @@ class TranscriptionService:
                     return texts[k]
             return prompt
 
-        async def _transcribe_chunk(chunk: Dict, depth: int = 0) -> str:
+        async def _transcribe_chunk(chunk: Dict, depth: int = 0) -> tuple:
+            """``(text, words)``, ``words`` in file time or None (to align)."""
             s = int(chunk["start"] * sampling_rate)
             e = int(chunk["end"] * sampling_rate)
             async with sem:
@@ -1041,24 +1131,44 @@ class TranscriptionService:
                 # runs for all chunks at t=0 and a later cancel would never
                 # stop the queued ones from hitting vLLM.
                 self._check_cancelled(job_id, "during transcription")
-                text = await asyncio.to_thread(
-                    self._transcribe_backend_segment,
-                    transcriber,
-                    audio[s:e],
-                    language,
-                    _context_for(chunk["index"]),
-                    transcript_mode,
-                )
+                if failure["abort"]:
+                    raise failure["error"]
+                failed = False
+                try:
+                    text, words = await asyncio.to_thread(
+                        self._transcribe_backend_words,
+                        transcriber,
+                        audio[s:e],
+                        language,
+                        _context_for(chunk["index"]),
+                        transcript_mode,
+                        native_words,
+                    )
+                except Exception as error:  # noqa: BLE001 - the backend already retried
+                    _chunk_failed(chunk, error)
+                    text, words, failed = "", [], True
             text = (text or "").strip()
+            if words:
+                words = [
+                    {**w, "start": round(chunk["start"] + w["start"], 3), "end": round(chunk["start"] + w["end"], 3)}
+                    for w in words
+                ]
             chunk_len = chunk["end"] - chunk["start"]
+            # A loop at the end of the output: what was said after it started
+            # is missing, so the chunk is worth another try, like an empty one.
+            before_loop = trim_tail_loop(text) if guard_loops else text
+            looped = before_loop != text
             # An empty result on a long chunk is not silence (Silero put speech
             # there): it's a dropped hallucination loop or a timeout. Retry on
             # two halves instead of losing minutes of speech.
-            if not text and chunk_len >= 2 * self.config.chunk_min_duration and depth < 2:
+            if (
+                (not text or looped) and not failed
+                and chunk_len >= 2 * self.config.chunk_min_duration and depth < 2
+            ):
                 halves = split_chunk(chunk, speech, min_part=self.config.chunk_min_duration / 2)
                 if len(halves) == 2:
                     logger.warning(
-                        f"[{request_id}] Empty/dropped output for chunk "
+                        f"[{request_id}] {'Repetition loop in' if looped else 'Empty/dropped'} output for chunk "
                         f"[{chunk['start']:.1f}-{chunk['end']:.1f}s]; retrying on two halves"
                     )
                     total[0] += 1
@@ -1068,8 +1178,16 @@ class TranscriptionService:
                     parts = await asyncio.gather(
                         *(_transcribe_chunk(h, depth + 1) for h in halves)
                     )
-                    text = " ".join(p for p in parts if p).strip()
-                    return text
+                    text = " ".join(t for t, _ in parts if t).strip()
+                    if not text and looped:
+                        lost[:] = [x for x in lost if not chunk["start"] <= x["start"] < chunk["end"]]
+                        return before_loop, None
+                    timed = [w for t, w in parts if t]
+                    return text, None if None in timed else [w for ws in timed for w in ws]
+            if looped:
+                text, words = before_loop, None
+            if not text and not failed and _speech_in(chunk["start"], chunk["end"]) >= self._MIN_LOST_SPEECH:
+                lost.append({"start": chunk["start"], "end": chunk["end"], "reason": "no_text"})
             done_count[0] += 1
             self._job_progress(
                 job_id,
@@ -1078,10 +1196,10 @@ class TranscriptionService:
             )
             if done_count[0] % 5 == 0 or done_count[0] == total[0]:
                 logger.info(f"[{request_id}] Progress: {done_count[0]}/{total[0]} chunks transcribed")
-            return text
+            return text, words
 
         async def _run(chunk: Dict):
-            texts[chunk["index"]] = await _transcribe_chunk(chunk)
+            texts[chunk["index"]], native[chunk["index"]] = await _transcribe_chunk(chunk)
 
         # A chunk reports progress only when it completes, and a single
         # request can run for minutes: the vLLM timeout is 3x the chunk
@@ -1097,17 +1215,22 @@ class TranscriptionService:
         )
         if timings is not None:
             timings["transcribe"] = time.monotonic() - t_asr
+        self._report_lost(lost, warnings, diagnostics)
 
         # ── 5. Wait for diarization ───────────────────────────────────
         turns: List[Dict] = []
+        exclusive: List[Dict] = []
         t_diar = time.monotonic()
         if diar_task is not None:
             self._job_progress(job_id, self._PROG_WA_DIARIZE[0], stage="diarizing")
             while not diar_task.done():
+                self._check_cancelled(job_id, "during diarization")
                 try:
                     await asyncio.wait_for(asyncio.shield(diar_task), timeout=5)
                 except asyncio.TimeoutError:
                     pass
+                except Exception:  # noqa: BLE001 - handled with its result below
+                    break
                 if not diar_task.done() and job_id:
                     cur = self._jobs.get(job_id, {}).get("progress", 0)
                     self._job_progress(job_id, min(cur + 0.1, self._PROG_WA_DIARIZE[1] - 1), stage="diarizing")
@@ -1119,7 +1242,15 @@ class TranscriptionService:
                 turns = []
             logger.info(f"[{request_id}] Diarization: {len(turns)} turns, "
                         f"{len({t.get('speaker') for t in turns})} speakers")
-            turns = await self._merge_clusters(audio, turns, speaker_hints, request_id, diagnostics)
+            merged: Dict[str, Any] = {}
+            turns = await self._merge_clusters(audio, turns, speaker_hints, request_id, merged)
+            into = {m["from"]: m["into"] for m in merged.get("merges") or []}
+            exclusive = [
+                {**t, "speaker": into.get(t["speaker"], t["speaker"])}
+                for t in (diar_extras.get("exclusive_turns") or [] if turns else [])
+            ]
+            if diagnostics is not None:
+                diagnostics.update(merged)
             if timings is not None:
                 # What was left to wait for once the chunks were transcribed
                 # (diarization runs alongside transcription), plus the merge.
@@ -1129,8 +1260,20 @@ class TranscriptionService:
         # ── 6. Forced alignment → words ───────────────────────────────
         self._check_cancelled(job_id, "before alignment")
         self._job_progress(job_id, self._PROG_WA_ALIGN[0], stage="aligning")
-        aligner = self._get_aligner() if align else None
         t_align = time.monotonic()
+        # The backend's own word times where it gave them, the aligner for the
+        # other chunks (all of them with a backend that times nothing).
+        to_align = [c for c in chunks if texts.get(c["index"]) and native.get(c["index"]) is None]
+        aligner = await asyncio.to_thread(self._get_aligner) if align and to_align else None
+        if align and to_align and aligner is None:
+            warnings.append(
+                f"forced aligner '{self.config.align_model}' unavailable: word times and speakers "
+                f"are approximate in {len(to_align)} of {len(chunks)} chunks"
+            )
+        if align and diagnostics is not None:
+            n_native = sum(1 for c in chunks if texts.get(c["index"])) - len(to_align)
+            if n_native or to_align:
+                diagnostics["word_timing"] = "ctc" if not n_native else "mixed" if to_align else "native"
         words: List[Dict] = []
         n_chunks = len(chunks)
         for i, chunk in enumerate(chunks):
@@ -1139,7 +1282,9 @@ class TranscriptionService:
                 continue
             s = int(chunk["start"] * sampling_rate)
             e = int(chunk["end"] * sampling_rate)
-            if aligner is not None:
+            if native.get(chunk["index"]) is not None:
+                chunk_words = native[chunk["index"]]
+            elif aligner is not None:
                 chunk_words = await self._await_with_heartbeat(
                     asyncio.ensure_future(
                         asyncio.to_thread(aligner.align, audio[s:e], text, chunk["start"])
@@ -1157,8 +1302,9 @@ class TranscriptionService:
         # ── 7. Word → speaker, words → segments ───────────────────────
         if diagnostics is not None:
             diagnostics["turns"] = turns
+            diagnostics["exclusive_turns"] = exclusive
         words = assign_word_speakers(
-            words, turns,
+            words, exclusive if self.config.exclusive_turns and exclusive else turns,
             max_gap=self.config.word_speaker_max_gap,
             min_overlap=self.config.word_speaker_min_overlap,
             ambiguity=self.config.word_speaker_ambiguity,
@@ -1172,6 +1318,26 @@ class TranscriptionService:
         self._job_progress(job_id, self._PROG_WA_ALIGN[1])
         logger.info(f"[{request_id}] wordalign: {len(words)} words → {len(segments)} segments")
         return segments
+
+    # A second of noise taken for speech is not worth a warning
+    _MIN_LOST_SPEECH = 3.0
+
+    @staticmethod
+    def _report_lost(lost: List[Dict], warnings: List[str], diagnostics: Optional[Dict[str, Any]]):
+        """Tell the caller where speech was heard and no text came out."""
+        spans: List[Dict] = []
+        for item in sorted(lost, key=lambda x: x["start"]):
+            if spans and item["reason"] == spans[-1]["reason"] and item["start"] - spans[-1]["end"] < 1.0:
+                spans[-1]["end"] = max(spans[-1]["end"], item["end"])
+            else:
+                spans.append(dict(item))
+        why = {"error": "the ASR backend failed", "no_text": "the ASR backend returned no text"}
+        for span in spans:
+            warnings.append(
+                f"not transcribed: {span['start']:.1f}-{span['end']:.1f}s has speech but {why[span['reason']]}"
+            )
+        if spans and diagnostics is not None:
+            diagnostics["untranscribed"] = spans
 
     async def transcribe_job_runner(
         self,
@@ -1191,6 +1357,7 @@ class TranscriptionService:
         context_bias: Optional[List[str]] = None,
         align: Optional[bool] = None,
         transcript_mode: Optional[str] = None,
+        word_timing: Optional[str] = None,
     ):
         try:
             # If cancelled while still pending, skip entirely
@@ -1215,6 +1382,7 @@ class TranscriptionService:
                 context_bias=context_bias,
                 align=align,
                 transcript_mode=transcript_mode,
+                word_timing=word_timing,
             )
         except CancelledError:
             logger.info(f"[{request_id}] Job {job_id} cancelled")
