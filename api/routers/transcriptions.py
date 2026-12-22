@@ -173,6 +173,7 @@ async def translate_audio(
     request: Request,
     file: UploadFile,
     config: Annotated[ServerConfig, Depends(get_config)],
+    auth: Annotated[None, ApiKeyDependency] = None,
     model: Annotated[str, Form()] = None,
     response_format: Annotated[ResponseFormat, Form()] = ResponseFormat.JSON,
 ):
