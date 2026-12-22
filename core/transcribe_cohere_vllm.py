@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import unicodedata
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -33,13 +34,18 @@ def _field(obj, name):
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
+def _letters(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFC", text) if c.isalnum())
+
+
 def parse_words(resp, text: str, duration: float, why: Optional[List[str]] = None) -> Optional[List[Dict]]:
     """Word times of a ``verbose_json`` response, or None when unusable.
 
     vLLM returns ``words`` at the top level (``segments`` is empty), each with
     ``word``, ``start`` and ``end`` in seconds. They replace the forced aligner,
-    so they are only trusted when they are complete: they spell the same text,
-    stay inside the audio and never go back in time (which is also what times
+    so they are only trusted when they are complete: they spell the same text
+    (letters and digits: a punctuation mark that stands alone, as in "ça ?", is
+    in the text and not among the words), stay inside the audio and never go back in time (which is also what times
     counted from the start of each internal 35 s window would look like).
     ``None`` sends the chunk to the CTC aligner instead; ``why``, when given,
     receives the reason.
@@ -51,7 +57,7 @@ def parse_words(resp, text: str, duration: float, why: Optional[List[str]] = Non
     timed: List[Tuple[str, float, float]] = []
     previous = 0.0
     for item in _field(resp, "words") or []:
-        letters = "".join(str(_field(item, "word") or "").split())
+        letters = _letters(str(_field(item, "word") or ""))
         if not letters:
             continue
         try:
@@ -71,7 +77,7 @@ def parse_words(resp, text: str, duration: float, why: Optional[List[str]] = Non
         previous = start
     if not timed:
         return refuse("no word returned")
-    spelled, expected = "".join(w for w, _, _ in timed), "".join(text.split())
+    spelled, expected = "".join(w for w, _, _ in timed), _letters(text)
     if spelled != expected:
         at = next((i for i, (a, b) in enumerate(zip(spelled, expected)) if a != b), min(len(spelled), len(expected)))
         return refuse(
@@ -84,7 +90,7 @@ def parse_words(resp, text: str, duration: float, why: Optional[List[str]] = Non
     letter_times = [(s, e) for w, s, e in timed for _ in w]
     words, at = [], 0
     for token in split_words(text):
-        size = len("".join(token.split()))
+        size = len(_letters(token))
         words.append({"word": token, "start": letter_times[at][0], "end": letter_times[at + size - 1][1]})
         at += size
     return words
@@ -100,6 +106,7 @@ class CohereVLLMTranscriber(VoxtralVLLMTranscriber):
     """
 
     _SERVICE_NAME = "cohere-vllm"
+    _PROFILE_NAME = "cohere-vllm"
 
     def __init__(
         self,
