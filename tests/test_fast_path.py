@@ -92,7 +92,8 @@ def service(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
 
     stub("torch")
-    stub("core.audio", load_audio=lambda path: np.zeros(16000 * SECONDS, dtype=np.float32))
+    stub("core.audio", load_audio=lambda path: np.zeros(16000 * SECONDS, dtype=np.float32),
+         load_two_tracks=lambda path: None)
     stub(
         "core.registry",
         create_transcriber=None,

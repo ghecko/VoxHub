@@ -95,6 +95,7 @@ async def transcribe_audio(
     align: Annotated[Optional[bool], Form()] = None,
     transcript_mode: Annotated[Optional[Literal["verbatim", "clean"]], Form()] = None,
     word_timing: Annotated[Optional[Literal["native", "ctc"]], Form()] = None,
+    tracks: Annotated[Optional[Literal["mic_others"]], Form()] = None,
 ):
     """
     OpenAI-compatible transcription endpoint.
@@ -110,6 +111,8 @@ async def transcribe_audio(
     output style and is likewise optional and ignored with a warning elsewhere.
     ``word_timing`` (``native`` | ``ctc``) picks what times the words of a
     backend that can do it itself; the others always use the CTC aligner.
+    ``tracks=mic_others`` says that a two-channel file holds the microphone
+    and what the computer played: each side is diarized on its own.
     ``align=false`` is the fast path for dictation (diarization off): forced
     alignment and the informational language probe are skipped, timestamps
     are approximate. ``verbose_json`` carries per-stage ``timings`` (seconds).
@@ -144,6 +147,7 @@ async def transcribe_audio(
             align=align,
             transcript_mode=transcript_mode,
             word_timing=word_timing,
+            tracks=tracks,
         )
 
         # 3. Format result
@@ -219,6 +223,7 @@ async def create_transcription_job(
     align: Annotated[Optional[bool], Form()] = None,
     transcript_mode: Annotated[Optional[Literal["verbatim", "clean"]], Form()] = None,
     word_timing: Annotated[Optional[Literal["native", "ctc"]], Form()] = None,
+    tracks: Annotated[Optional[Literal["mic_others"]], Form()] = None,
 ):
     request_id = getattr(request.state, "request_id", "unknown")
     job_id = str(uuid.uuid4())
@@ -254,6 +259,7 @@ async def create_transcription_job(
         align=align,
         transcript_mode=transcript_mode,
         word_timing=word_timing,
+        tracks=tracks,
     )
 
     return {

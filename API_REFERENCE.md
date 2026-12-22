@@ -41,6 +41,7 @@ Transcribe an audio file. OpenAI-compatible — any client that works with the O
 | `context_bias` | string (repeatable) | no | `null` | Terms to bias recognition towards, one form field per term (Mistral's format). Accepted for forward compatibility: no current backend supports it, so it is ignored and a `context_bias ignored` warning is added to the result. |
 | `transcript_mode` | string | no | Backend default (`verbatim` for Cohere) | `verbatim` keeps fillers and repetitions; `clean` removes them. Supported by `cohere:transcribe-2.0` and `cohere:transcribe-2.0-vllm`; optional for every other backend, which accepts and ignores it with a warning. |
 | `word_timing` | string | no | `native` when the backend can (`VOXHUB_NATIVE_WORD_TIMES`) | What times the words (`wordalign`): `native` = the ASR model itself (`cohere:transcribe-2.0-vllm`), `ctc` = the forced aligner. Every other backend uses the aligner. |
+| `tracks` | string | no | `null` | `mic_others`: the first channel of the file is the microphone, the second what the computer played (OpenHiNotes desktop app). Each is diarized on its own and the echo of the loudspeakers is dropped from the microphone. No effect on a file that does not have two channels, without `diarize`, or on `legacy`. |
 | `response_format` | string | no | `json` | Output format. One of: `json`, `verbose_json`, `text`, `srt`, `vtt`, `vtt_json`. See [Response Formats](#response-formats). |
 | `temperature` | float | no | `0.0` | Sampling temperature (0.0–1.0). Higher values produce more varied output. |
 | `timestamp_granularities[]` | string[] | no | `["segment"]` | Timestamp detail level. Values: `segment`, `word`. With `word`, `verbose_json` carries a `words` array per segment (and a flat top-level `words`). Word timestamps are produced by the `wordalign` pipeline only. |
@@ -123,6 +124,8 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
 > `untranscribed` lists the stretches where speech was heard and no text came out, as `{start, end, reason}` with `reason` = `error` (the ASR backend failed on that chunk) or `no_text`. Each one is also a line in `warnings`. A request only fails when more than `VOXHUB_MAX_FAILED_FRACTION` of the speech is in failed chunks.
 >
 > `diarization_exclusive` is `diarization` with one speaker at a time (pyannote.audio 4).
+>
+> `speaker_tracks` (with `tracks=mic_others` and a two-channel file) maps each speaker to `mic` or `others`. One speaker only on `mic` is the person who recorded; several are people around the same microphone.
 
 > `timings` (VoxHub extension) gives the seconds spent in each stage of the request: `queue` (waiting for a free slot while another transcription runs), `load_audio`, `model`, `language`, `aligner_load`, `vad`, `transcribe`, `diarize` (what was left to wait for once the chunks were transcribed), `align`, `embeddings` and `total`. Stages that did not run are absent. Two more values split `vad` (wordalign pipeline): `vad_wait`, the time before a worker thread picked the VAD up, and `vad_cpu`, the CPU time that thread spent on it. Silero takes about 10 ms of CPU per second of audio; a `vad` well above `vad_wait + vad_cpu` means the thread was kept waiting instead of computing.
 
@@ -214,6 +217,7 @@ Same as `/v1/audio/transcriptions`, except `temperature` and `timestamp_granular
 | `context_bias` | string (repeatable) | no | `null` | Terms to bias recognition towards (see above) |
 | `transcript_mode` | string | no | Backend default | `verbatim` or `clean` (Cohere only; ignored with a warning elsewhere) |
 | `word_timing` | string | no | `native` when the backend can (`VOXHUB_NATIVE_WORD_TIMES`) | What times the words (`wordalign`): `native` = the ASR model itself (`cohere:transcribe-2.0-vllm`), `ctc` = the forced aligner. Every other backend uses the aligner. |
+| `tracks` | string | no | `null` | `mic_others`: the first channel of the file is the microphone, the second what the computer played (OpenHiNotes desktop app). Each is diarized on its own and the echo of the loudspeakers is dropped from the microphone. No effect on a file that does not have two channels, without `diarize`, or on `legacy`. |
 | `response_format` | string | no | `json` | Output format for the eventual result |
 | `diarize` | bool | no | Server default | Enable/disable diarization |
 | `vad_mode` | string | no | Server default | VAD strategy (legacy pipeline): `silero`, `pyannote`, `hybrid`, `none` |

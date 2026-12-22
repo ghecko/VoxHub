@@ -220,11 +220,14 @@ def extract_per_speaker_embeddings(
     sample_rate: int = 16000,
     hf_token: Optional[str] = None,
     model_id: Optional[str] = None,
+    speaker_audio: Optional[Dict[str, np.ndarray]] = None,
 ) -> Dict[str, Dict]:
     """One embedding per speaker from diarized segments (all of their speech).
 
     Returns ``{"SPEAKER_00": {"embedding": [...], "embedding_dim": N,
     "speech_duration": 45.2}, ...}``; speakers with < 1 s of speech are skipped.
+    ``speaker_audio`` gives a speaker another waveform than *audio*, on the
+    same clock: the channel they are alone on in a two-track recording.
     """
     backend = get_embedding_backend(model_id, hf_token)
     by_speaker: Dict[str, List[Dict]] = {}
@@ -234,7 +237,8 @@ def extract_per_speaker_embeddings(
 
     result = {}
     for speaker, segs in by_speaker.items():
-        wav, total = _concat_speaker_audio(audio, segs, sample_rate, None)
+        source = (speaker_audio or {}).get(speaker, audio)
+        wav, total = _concat_speaker_audio(source, segs, sample_rate, None)
         if len(wav) < sample_rate:
             logger.warning("Skipping embedding for %s: only %.1fs of speech", speaker, total)
             continue
