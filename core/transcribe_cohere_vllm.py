@@ -30,7 +30,7 @@ def _field(obj, name):
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
-def parse_words(resp, text: str, duration: float) -> Optional[List[Dict]]:
+def parse_words(resp, text: str, duration: float, why: Optional[List[str]] = None) -> Optional[List[Dict]]:
     """Word times of a ``verbose_json`` response, or None when unusable.
 
     vLLM returns ``words`` at the top level (``segments`` is empty), each with
@@ -38,8 +38,13 @@ def parse_words(resp, text: str, duration: float) -> Optional[List[Dict]]:
     so they are only trusted when they are complete: they spell the same text,
     stay inside the audio and never go back in time (which is also what times
     counted from the start of each internal 35 s window would look like).
-    ``None`` sends the chunk to the CTC aligner instead.
+    ``None`` sends the chunk to the CTC aligner instead; ``why``, when given,
+    receives the reason.
     """
+    def refuse(reason: str) -> None:
+        if why is not None:
+            why.append(reason)
+
     timed: List[Tuple[str, float, float]] = []
     previous = 0.0
     for item in _field(resp, "words") or []:
@@ -49,16 +54,27 @@ def parse_words(resp, text: str, duration: float) -> Optional[List[Dict]]:
         try:
             start, end = float(_field(item, "start")), float(_field(item, "end"))
         except (TypeError, ValueError):
-            return None
+            return refuse(f"word {len(timed)} has no time")
         if not (math.isfinite(start) and math.isfinite(end)):
-            return None
-        if start < previous - _TIME_TOLERANCE or end < start or end > duration + _TIME_TOLERANCE:
-            return None
+            return refuse(f"word {len(timed)} has no time")
+        if start < previous - _TIME_TOLERANCE:
+            return refuse(f"word {len(timed)} starts at {start:.2f}s, before the previous one ({previous:.2f}s)")
+        if end < start:
+            return refuse(f"word {len(timed)} ends before it starts ({start:.2f}-{end:.2f}s)")
+        if end > duration + _TIME_TOLERANCE:
+            return refuse(f"word {len(timed)} ends at {end:.2f}s, after the audio ({duration:.2f}s)")
         start = min(max(start, previous), duration)
         timed.append((letters, start, max(start, min(end, duration))))
         previous = start
-    if not timed or "".join(w for w, _, _ in timed) != "".join(text.split()):
-        return None
+    if not timed:
+        return refuse("no word returned")
+    spelled, expected = "".join(w for w, _, _ in timed), "".join(text.split())
+    if spelled != expected:
+        at = next((i for i, (a, b) in enumerate(zip(spelled, expected)) if a != b), min(len(spelled), len(expected)))
+        return refuse(
+            f"the words do not spell the text: {len(spelled)} letters against {len(expected)}, "
+            f"different from letter {at}"
+        )
 
     # The words of the text as VoxHub splits them ("ça ?" is one word), each
     # taking its times from the letters it is made of.
@@ -170,11 +186,12 @@ class CohereVLLMTranscriber(VoxtralVLLMTranscriber):
 
         def extract(resp):
             text = self._extract_text(resp).strip()
-            words = parse_words(resp, text, duration) if text else []
+            why: List[str] = []
+            words = parse_words(resp, text, duration, why) if text else []
             if words is None:
                 logger.info(
-                    "Cohere gave no usable word times for a %.1fs chunk (%d words returned); "
-                    "the CTC aligner takes over", duration, len(_field(resp, "words") or []),
+                    "Cohere's word times not used for a %.1fs chunk (%d words returned), the CTC aligner "
+                    "takes over: %s", duration, len(_field(resp, "words") or []), "; ".join(why),
                 )
             return text, words
 

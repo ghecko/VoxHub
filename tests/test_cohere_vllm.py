@@ -121,6 +121,14 @@ def test_word_times_that_cannot_be_trusted_go_to_the_aligner(cohere_vllm_module,
     assert text == "bon jour" and parsed is None
 
 
+def test_the_reason_word_times_are_refused_is_logged(cohere_vllm_module, caplog):
+    caplog.set_level("INFO")
+    _words(cohere_vllm_module, _response("bon jour", [("bon", 5.0, 5.4), ("jour", 0.2, 0.4)]))
+    assert "word 1 starts at 0.20s, before the previous one (5.00s)" in caplog.text
+    _words(cohere_vllm_module, _response("bon jour", [("bon", 0.0, 0.4)]))
+    assert "3 letters against 7" in caplog.text
+
+
 def test_a_server_that_refuses_word_times_still_transcribes(cohere_vllm_module):
     transcriber, _ = _transcriber(cohere_vllm_module)
 
